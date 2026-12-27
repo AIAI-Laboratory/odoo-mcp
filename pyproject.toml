@@ -29,12 +29,13 @@ packages = ["src/odoo_mcp"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = ["integration: opt-in tests against a real Odoo 19 server"]
 
 [tool.ruff]
 line-length = 88
 target-version = "py312"
-extend-exclude = ["dev"]
+extend-exclude = ["docs", "dev"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "D"]

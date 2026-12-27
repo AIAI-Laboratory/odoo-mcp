@@ -263,11 +263,28 @@ Ghi (chỉ đăng ký khi `ODOO_MCP_READ_ONLY=false`):
 
 Ghi chú nghiệp vụ:
 
-- `create_transfer`: service tự suy ra picking type và địa điểm mặc định từ
-  `warehouse_id` + `transfer_type` (incoming: về stock location; outgoing:
-  từ stock location; internal: bắt buộc đủ source/destination). Với Odoo,
-  move lines có thể truyền qua `move_ids`/`move_line_ids` trong một lệnh
-  `create` (một transaction).
+- **ID sản phẩm**: mọi `product_id` trong tool là ID của `product.product`
+  (biến thể). `create_product` tạo `product.template` một biến thể và trả
+  ID của `product.product` tương ứng. `search_products`/`get_product` liệt
+  kê theo biến thể. `update_product`: `name`, `list_price`, `description`
+  cập nhật ở mức template (áp dụng cho mọi biến thể của template đó);
+  `sku` (`default_code`) cập nhật ở mức biến thể. Chỉnh riêng từng biến
+  thể của sản phẩm nhiều biến thể ngoài MVP.
+- **Sản phẩm có lô/serial**: MVP chỉ hỗ trợ sản phẩm không theo dõi
+  (`tracking = 'none'`). `get_stock_levels` cộng tổng `quantity` theo
+  product + location. `adjust_stock` chỉ chạy khi có đúng một quant cho
+  product + location (không lot/package/owner); nếu không, trả `ToolError`
+  giải thích. Sản phẩm có `tracking != 'none'` bị từ chối rõ ràng ở
+  `adjust_stock` và `create_transfer`.
+- **`reason` của `adjust_stock`**: chỉ ghi vào audit log local
+  (`core/safety.py`), không lưu vào Odoo ở MVP.
+- `create_transfer`: service chọn picking type theo `warehouse_id` +
+  `transfer_type` (`incoming`/`outgoing`/`internal`). Địa điểm được giải
+  quyết theo thứ tự: giá trị truyền tường minh (`source_location_id`/
+  `destination_location_id`) > mặc định của picking type > lỗi `ToolError`
+  yêu cầu truyền rõ địa điểm. Mọi loại phiếu đều cho phép override địa
+  điểm của phía tương ứng. Với Odoo, move lines có thể truyền qua
+  `move_ids`/`move_line_ids` trong một lệnh `create` (một transaction).
 - `validate_transfer`: chỉ thành công khi phiếu đủ điều kiện và mọi dòng
   có `quantity` đạt demand; nếu Odoo trả về action wizard hoặc phiếu không
   ở trạng thái cho phép, trả `ToolError` mô tả tình huống (wizard ngoài

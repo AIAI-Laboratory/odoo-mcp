@@ -58,10 +58,14 @@ tool MCP, với cấu hình tối thiểu là URL Odoo và API key.
   - Header bắt buộc: `Authorization: bearer <API_KEY>`,
     `Content-Type: application/json`; khuyến nghị `User-Agent: odoo-mcp/<version>`;
     `X-Odoo-Database: <db>` khi có cấu hình database (cần cho server đa DB).
-  - Body JSON: các tham số method theo tên, cộng `ids` (mảng id, bỏ trống
-    với method `@api.model`) và `context` (object, tùy chọn).
-  - Thành công: HTTP 200 + JSON là giá trị trả về.
-  - Lỗi: HTTP 4xx/5xx + JSON `{name, message, arguments, context, debug}`.
+  - Body JSON: các tham số method theo tên (đúng chữ ký ORM: `create(vals_list)`,
+    `write(vals)`, `search_read(...)`), cộng `ids` (mảng id, bỏ trống với
+    method `@api.model`) và `context` (object, tùy chọn).
+  - Many2one trả `[id, "display_name"]` hoặc `false`; cần chuẩn hóa.
+  - Thành công: HTTP 200 + JSON là giá trị trả về (method void trả `null`).
+  - Lỗi: HTTP 400 (field không tồn tại, `MissingError`...), 401/403 (xác
+    thực) hoặc 5xx; body JSON `{name, message, arguments, context, debug}`.
+    Không đưa `debug` ra ngoài.
   - Mỗi lời gọi là một transaction riêng; không thể gộp nhiều lời gọi vào
     một transaction. Ưu tiên method `action_*` / method làm xong việc trong
     một lần gọi.
@@ -161,7 +165,7 @@ class OdooClient(Protocol):
 ```
 
 - `Json2Client` là implementation duy nhất ở MVP, dùng một `httpx.AsyncClient`
-  dùng chung, base URL `{odoO_url}/json/2/`, timeout mặc định 30 giây.
+  dùng chung, base URL `{odoo_url}/json/2/`, timeout mặc định 30 giây.
 - Không tự retry (đặc biệt không retry thao tác ghi).
 - Chấp nhận `transport=httpx.MockTransport` (hoặc client inject sẵn) để
   test không cần Odoo thật.
@@ -174,8 +178,11 @@ class OdooClient(Protocol):
 
 - `OdooError(Exception)` — base, message an toàn cho người dùng, có `code`.
 - `OdooAuthError` (401/403), `OdooValidationError` (400/422),
-  `OdooNotFoundError` (404 / Odoo `MissingError`), `OdooServerError` (5xx),
-  `OdooConnectionError` (lỗi mạng/timeout).
+  `OdooNotFoundError`, `OdooServerError` (5xx), `OdooConnectionError`
+  (lỗi mạng/timeout). Odoo 19 JSON-2 trả HTTP 400 cho cả field không tồn
+  tại lẫn record không tồn tại, nên phân loại theo `name` trong body:
+  lớp exception kết thúc bằng `MissingError` → `OdooNotFoundError`, còn lại
+  → `OdooValidationError`.
 - `Json2Client` parse error body, lấy `message` (bỏ `name` nội bộ, **không**
   đưa `debug` ra); log `debug` ở mức DEBUG nếu cần điều tra.
 - Tool: `except OdooError as exc: raise ToolError(str(exc)) from exc` để
@@ -236,6 +243,9 @@ rõ ra stderr, exit code khác 0.
   (`total` lấy bằng lời gọi `search_count`).
 - Mọi `search_read`/`read` đều truyền `fields=[...]` cố định; Pydantic model
   `extra="ignore"` để chịu được field thêm từ customization.
+- Giá trị many2one (`[id, "display_name"]` / `false`) được service chuẩn hóa
+  thành `id` + `name` hoặc `None` trước khi trả model; tool không trả raw
+  tuple của Odoo.
 
 ### 5.8 Tool catalog (MVP)
 
@@ -243,33 +253,38 @@ rõ ra stderr, exit code khác 0.
 
 | Tool | Input chính | Output |
 |---|---|---|
-| `search_products` | `query?`, `include_archived=False`, `limit`, `offset` | `Page[ProductSummary]` (id, name, sku, type, list_price, qty_available, uom) |
-| `get_product` | `product_id` | `ProductDetail` |
-| `get_stock_levels` | `product_id?`, `warehouse_id?`, `location_id?`, `include_zero=False`, `limit`, `offset` | `Page[StockLevel]` (product, location, quantity, reserved_quantity) |
+| `search_products` | `query?`, `include_archived=False`, `limit`, `offset`, `extra_fields?` | `Page[ProductSummary]` (id, name, sku, type, is_storable, tracking, list_price, qty_available, free_qty, uom) |
+| `get_product` | `product_id`, `extra_fields?` | `ProductDetail` |
+| `get_stock_levels` | `product_id?`, `warehouse_id?`, `location_id?`, `include_zero=False`, `limit`, `offset`, `extra_fields?` | `Page[StockLevel]` (product, location, quantity, reserved_quantity, available_quantity) |
 | `list_warehouses` | — | `list[Warehouse]` (id, name, code, stock location id) |
-| `search_locations` | `warehouse_id?`, `usage?`, `query?`, `limit`, `offset` | `Page[Location]` |
-| `search_transfers` | `state?`, `query?`, `limit`, `offset` | `Page[TransferSummary]` (id, name, state, origin, partner, picking type, dates) |
+| `search_locations` | `warehouse_id?`, `usage?`, `query?`, `limit`, `offset`, `extra_fields?` | `Page[Location]` |
+| `search_transfers` | `state?`, `query?`, `limit`, `offset`, `extra_fields?` | `Page[TransferSummary]` (id, name, state, origin, partner, picking type, dates) |
 | `get_transfer` | `picking_id` | `TransferDetail` kèm `list[MoveLine]` |
+| `describe_model` | `model` (allowlist Inventory), `query?` | metadata field từ `fields_get` (name, type, string, relation, readonly, required, store, selection) |
 
 Ghi (chỉ đăng ký khi `ODOO_MCP_READ_ONLY=false`):
 
 | Tool | Input chính | Hành vi |
 |---|---|---|
-| `create_product` | `name`, `sku?`, `product_type="product"`, `list_price=0`, `uom_id?` | Tạo product.template/product; trả id, name |
-| `update_product` | `product_id`, `name?`, `sku?`, `list_price?`, `description?` | Chỉ cập nhật field được phép, partial update |
-| `adjust_stock` | `product_id`, `location_id`, `quantity` (>=0), `reason?` | Đặt số lượng kiểm kê trên stock.quant và áp dụng (`action_apply_inventory`); trả tồn mới |
-| `create_transfer` | `transfer_type` (`incoming`/`outgoing`/`internal`), `warehouse_id`, `source_location_id?`, `destination_location_id?`, `lines: list[{product_id, quantity}]`, `origin?`, `note?` | Tạo stock.picking + move lines, xác nhận (`action_confirm`); trả id, name, state |
+| `create_product` | `name`, `sku?`, `product_type="consu"` (`consu`/`service`), `is_storable=True`, `list_price=0`, `uom_id?`, `extra_values?` | Tạo `product.template` một biến thể; trả `product.product` id, name |
+| `update_product` | `product_id`, `name?`, `sku?`, `list_price?`, `description?`, `extra_values?` | Chỉ cập nhật field được phép, partial update |
+| `adjust_stock` | `product_id`, `location_id`, `quantity` (>=0), `reason?` | Đặt số lượng kiểm kê trên `stock.quant` rồi `action_apply_inventory`; trả tồn mới |
+| `create_transfer` | `transfer_type` (`incoming`/`outgoing`/`internal`), `warehouse_id`, `source_location_id?`, `destination_location_id?`, `lines: list[{product_id, quantity}]`, `origin?`, `note?` | Tạo `stock.picking` + move lines lồng trong một `create`, `action_confirm`, `action_assign`; trả id, name, state |
 | `validate_transfer` | `picking_id` | Gọi `button_validate`; trả state mới |
 
 Ghi chú nghiệp vụ:
 
 - **ID sản phẩm**: mọi `product_id` trong tool là ID của `product.product`
   (biến thể). `create_product` tạo `product.template` một biến thể và trả
-  ID của `product.product` tương ứng. `search_products`/`get_product` liệt
-  kê theo biến thể. `update_product`: `name`, `list_price`, `description`
-  cập nhật ở mức template (áp dụng cho mọi biến thể của template đó);
-  `sku` (`default_code`) cập nhật ở mức biến thể. Chỉnh riêng từng biến
-  thể của sản phẩm nhiều biến thể ngoài MVP.
+  ID của `product.product` tương ứng (`product_variant_id`).
+  `search_products`/`get_product` liệt kê theo biến thể. `update_product`:
+  `name`, `list_price`, `description` cập nhật ở mức template (áp dụng cho
+  mọi biến thể của template đó); `sku` (`default_code`) cập nhật ở mức
+  biến thể. Chỉnh riêng từng biến thể của sản phẩm nhiều biến thể ngoài MVP.
+- **Loại sản phẩm Odoo 19**: `type` là `consu` (Goods), `service`, `combo`;
+  `is_storable` là boolean riêng ("Track Inventory"). `create_product` chỉ
+  nhận `consu`/`service`; `combo` ngoài MVP. Với `service`, `is_storable`
+  luôn là false.
 - **Sản phẩm có lô/serial**: MVP chỉ hỗ trợ sản phẩm không theo dõi
   (`tracking = 'none'`). `get_stock_levels` cộng tổng `quantity` theo
   product + location. `adjust_stock` chỉ chạy khi có đúng một quant cho
@@ -283,18 +298,101 @@ Ghi chú nghiệp vụ:
   quyết theo thứ tự: giá trị truyền tường minh (`source_location_id`/
   `destination_location_id`) > mặc định của picking type > lỗi `ToolError`
   yêu cầu truyền rõ địa điểm. Mọi loại phiếu đều cho phép override địa
-  điểm của phía tương ứng. Với Odoo, move lines có thể truyền qua
-  `move_ids`/`move_line_ids` trong một lệnh `create` (một transaction).
+  điểm của phía tương ứng. **Chặn source == destination** (picking type
+  internal mặc định cả hai là `WH/Stock`). Với Odoo, move lines truyền qua
+  `move_ids` lồng nhau trong một lệnh `create` (một transaction).
 - `validate_transfer`: chỉ thành công khi phiếu đủ điều kiện và mọi dòng
-  có `quantity` đạt demand; nếu Odoo trả về action wizard hoặc phiếu không
-  ở trạng thái cho phép, trả `ToolError` mô tả tình huống (wizard ngoài
-  phạm vi MVP).
-- `adjust_stock`: Odoo yêu cầu đặt `inventory_quantity` rồi mới gọi
-  `action_apply_inventory`, tức hai lời gọi JSON-2 / hai transaction; chấp
-  nhận rủi ro race nhỏ này ở MVP và ghi rõ trong docstring/README. Nếu cần
-  đảm bảo nguyên tử tuyệt đối, tương lai thêm một Odoo addon mỏng cung cấp
-  method gộp — không làm ở MVP.
+  có `quantity` đạt demand; `button_validate` trả `True` khi thành công.
+  Nếu Odoo trả về dict action wizard (ví dụ `stock.backorder.confirmation`
+  khi thiếu số lượng) hoặc phiếu không ở trạng thái cho phép, trả
+  `ToolError` mô tả tình huống (wizard ngoài phạm vi MVP).
+- `adjust_stock`: tạo quant (nếu chưa có) với `inventory_quantity` +
+  `inventory_quantity_set=true`, hoặc `write` quant có sẵn, rồi gọi
+  `action_apply_inventory(ids=[quant_id])`; Odoo tự tạo quant bù tại
+  location `Inventory adjustment` (usage `inventory`, không nằm trong
+  internal). Nếu `action_apply_inventory` trả dict wizard
+  (`stock.inventory.conflict` khi quant `is_outdated`) → `ToolError`. Đây là
+  hai lời gọi JSON-2 / hai transaction; chấp nhận rủi ro race nhỏ này ở
+  MVP và ghi rõ trong docstring/README. Nếu cần đảm bảo nguyên tử tuyệt
+  đối, tương lai thêm một Odoo addon mỏng cung cấp method gộp — không làm
+  ở MVP.
 - Không có tool xóa sản phẩm/phiếu, không có tool gọi ORM tùy ý.
+
+### 5.9 An toàn cho thao tác ghi
+
+- Mặc định read-only: tool ghi **không được đăng ký** (model không thấy
+  trong `tools/list`), không chỉ là bị chặn lúc gọi. Muốn ghi phải đặt
+  `ODOO_MCP_READ_ONLY=false`.
+- Annotations mô tả đúng tính chất read-only/destructive để host tự quyết
+  định hỏi người dùng.
+- `core/safety.py`: logger audit cho mọi thao tác ghi (tool, id/đối tượng
+  tác động, kết quả thành công/thất bại) ghi ra stderr; không log API key.
+- Quyền thật sự do Odoo quyết định qua user sở hữu API key (tài liệu
+  khuyến nghị dùng bot user với quyền tối thiểu).
+
+### 5.10 Tổng quát hóa cho Odoo có tùy biến (H1)
+
+- `describe_model(model, query?)`: gọi `fields_get` qua JSON-2 với các
+  thuộc tính `string`, `type`, `relation`, `readonly`, `required`, `store`,
+  `selection`; chỉ cho model trong allowlist Inventory; cache theo process;
+  dùng để agent tự khám phá field kể cả field custom (`x_*`).
+- `extra_fields: list[str]` (tùy chọn) trên các tool đọc: service kiểm tra
+  từng field với metadata `fields_get` (cache); field không tồn tại →
+  `ToolError` nêu tên field. Giá trị trả trong `extra: dict[str, Any]` của
+  model (many2one đã chuẩn hóa).
+- `extra_values: dict[str, Any]` (tùy chọn) trên các tool ghi: chỉ chấp
+  nhận field có trong `fields_get`, `readonly=False`, `store=True`, kiểu
+  scalar (`char`, `text`, `integer`, `float`, `boolean`, `date`,
+  `datetime`, `selection`, `many2one` với id int); từ chối field hệ
+  thống/trạng thái và kiểu quan hệ phức tạp (`one2many`, `many2many`,
+  `binary`) → `ToolError`. Ghi cùng lệnh create/write chính.
+- Field lõi của tool đọc được giao với metadata thực tế (`fields_get`):
+  field nào môi trường Odoo không có thì bỏ khỏi truy vấn, model trả
+  `None`; tool đọc không sập vì thiếu field. Với ghi, field lõi thiếu →
+  `ToolError` rõ ràng.
+- Pydantic model `extra="ignore"`; field Odoo thêm không làm lỗi validate.
+- Allowlist model Inventory: `product.product`, `product.template`,
+  `stock.quant`, `stock.picking`, `stock.move`, `stock.warehouse`,
+  `stock.location`, `stock.picking.type`, `uom.uom`.
+- Không mở CRUD tổng quát (H2) ở MVP; kiến trúc domain tự đăng ký là seam
+  để thêm sau nếu cần.
+
+### 5.11 Kết quả kiểm chứng trên Odoo 19 (spike 2026-12-27)
+
+Môi trường: Docker `odoo:19.0` (19.0-20261223) + `postgres:16`, module
+`stock`, DB seed sản phẩm/kho/quant/phiếu (script + compose nằm ở
+`spike/odoo19/`, không đưa vào sản phẩm). Các điểm xác nhận:
+
+- Tạo sản phẩm: `product.template/create` với `vals_list` (gồm `type`,
+  `is_storable`, `tracking`, `uom_id`, `list_price`, `default_code`);
+  `uom.uom` không còn `category_id`; lấy UoM mặc định bằng xmlid
+  `uom.product_uom_unit`; id biến thể lấy từ `product_variant_id`.
+- `product.product` trả được field computed (`qty_available`, `free_qty`,
+  `virtual_available`) qua `search_read`; `type` là `consu`/`service`/`combo`,
+  `is_storable` là field riêng.
+- Many2one trả `[id, "display_name"]` hoặc `false`.
+- `stock.quant`: điều chỉnh tồn bằng cách tạo quant với
+  `inventory_quantity` + `inventory_quantity_set=true` (hoặc `write` quant
+  có sẵn) rồi `action_apply_inventory(ids=[...])`; thành công trả `null`,
+  Odoo tự tạo quant bù tại location `Inventory adjustment` (usage
+  `inventory`). Nếu quant `is_outdated`, `action_apply_inventory` trả dict
+  wizard `stock.inventory.conflict` → tool phải báo lỗi.
+- `stock.picking`: tạo bằng `create` với `move_ids` lồng nhau, sau đó
+  `action_confirm` và `action_assign`; phiếu chuyển sang `assigned`.
+- `stock.picking.type` internal mặc định source = destination = `WH/Stock`
+  → phải chặn source == destination.
+- `stock.move`: demand là `product_uom_qty`, thực tế là `quantity`, có
+  `picked`, `state`; không có field `name`.
+- `button_validate`: trả `True` và chuyển `done` khi phiếu đủ số lượng;
+  nếu thiếu (quantity < demand) trả dict wizard
+  `stock.backorder.confirmation` và phiếu vẫn `assigned` → tool trả
+  `ToolError`, không xử lý wizard.
+- `fields_get` chạy qua JSON-2 (135 field với `product.product`); field
+  custom thêm qua `ir.model.fields` xuất hiện và đọc/ghi được sau khi Odoo
+  reload registry → mô hình `describe_model` + `extra_fields`/`extra_values`
+  khả thi.
+- Lỗi: field không tồn tại và id không tồn tại đều trả HTTP 400; API key
+  sai trả 401; body lỗi kèm `debug` traceback dài.
 
 ### 5.9 An toàn cho thao tác ghi
 
@@ -332,9 +430,9 @@ Ghi chú nghiệp vụ:
 ## 7. Việc để builder tự quyết
 
 - Backend build của `pyproject.toml` (uv_build hay hatchling).
-- Cách tổ chức chính xác lời gọi trong service (helpers nội bộ), tên field
-  Odoo cụ thể cần `fields=[...]` (kiểm tra trên Odoo 19 thật),
-  cách resolve UoM mặc định khi `uom_id` bỏ trống (ưu tiên xmlid
-  `uom.product_uom_unit`, lỗi rõ nếu không resolve được).
+- Cách tổ chức chính xác lời gọi trong service (helpers nội bộ), danh sách
+  field cụ thể cho từng model trong `fields=[...]`, cách resolve UoM mặc
+  định khi `uom_id` bỏ trống (ưu tiên xmlid `uom.product_uom_unit`, lỗi rõ
+  nếu không resolve được).
 - Chi tiết format log audit, nội dung `instructions` cụ thể.
 - Có/không GitHub Actions ở MVP (không bắt buộc).

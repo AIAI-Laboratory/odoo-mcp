@@ -1,61 +1,84 @@
-# Môi trường Odoo 19 dev
+# Odoo 19 development environment
 
-Docker Compose dựng Odoo 19 + PostgreSQL 16 để phát triển và kiểm thử
-`odoo-mcp` với dữ liệu Inventory thực tế (sản phẩm thường, lô, serial, dịch
-vụ; 2 kho; nhiều kệ; phiếu nhập/xuất/điều chuyển; field tùy biến).
+Docker Compose setup with Odoo 19 + PostgreSQL 16 for developing and testing
+`odoo-mcp` against realistic Inventory data (regular products, lots, serials,
+services; 2 warehouses; several shelves; incoming/outgoing/internal transfers;
+a custom field).
 
 - Compose project: `odoo-mcp-dev`.
-- Postgres chỉ nằm trong Docker network, **không mở cổng ra host**; chỉ Odoo
-  mở cổng `${ODOO_PORT}`.
-- Thông tin nhạy cảm (cổng, user, password, tên DB) nằm trong
-  `dev/odoo19/.env` (không commit). Mẫu ở `dev/odoo19/.env.example`.
+- Postgres runs only inside the Docker network and **does not publish a host
+  port**; only Odoo exposes `${ODOO_PORT}`.
+- Sensitive values (port, user, password, database names) live in
+  `dev/odoo19/.env` (not committed). See `dev/odoo19/.env.example`.
 
-## Chuẩn bị
+## Prepare the environment file
 
 ```powershell
 Copy-Item dev/odoo19/.env.example dev/odoo19/.env
 notepad dev/odoo19/.env
 ```
 
-Điền `ODOO_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`,
-`ODOO_DB` rồi lưu lại.
+Fill in `ODOO_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`,
+`ODOO_DB`, then save.
 
-## Khởi động lần đầu
+## First-time startup
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File dev/odoo19/bootstrap.ps1
 ```
 
-Script pull image, chờ Postgres healthy, khởi tạo DB Odoo với module
-`stock` và `product_expiry` (không demo data), rồi chạy Odoo tại
-`http://localhost:<ODOO_PORT>`.
+The script pulls the images, waits for Postgres to become healthy, initializes
+the Odoo database with the `stock` and `product_expiry` modules (no demo data),
+then starts Odoo at `http://localhost:<ODOO_PORT>`.
 
-## Seed dữ liệu mẫu
+## Seed sample data
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File dev/odoo19/seed.ps1
 ```
 
-Seed tạo công ty "Công ty TNHH Thiết bị Văn phòng Minh Phát" với dữ liệu:
+The seed creates the company "Công ty TNHH Thiết bị Văn phòng Minh Phát" with:
 
-- Kho Hà Nội (`WH`) và Kho Đà Nẵng (`DN`), các kệ `Kệ A1`, `Kệ A2`,
-  `Kệ Điện tử`, `Kệ C1`.
-- Sản phẩm serial: laptop Dell Latitude 5440, màn hình Dell P2422H,
-  router TP-Link Archer AX55.
-- Sản phẩm theo lô: mực in HP 85A (có hạn sử dụng), cáp mạng Cat6.
-- Sản phẩm thường: giấy A4, ghế văn phòng; dịch vụ cài đặt; một sản phẩm
-  đã ngừng kinh doanh.
-- Field tùy biến `x_warranty_months` trên `product.product`.
-- Phiếu nhập đã xong, điều chuyển nội bộ đã xong, giao hàng đã xong, một
-  giao hàng đang chờ xuất (`assigned`) và một phiếu nhập nháp (`draft`).
+- Warehouses `Kho Hà Nội` (`WH`) and `Kho Đà Nẵng` (`DN`), plus shelves
+  `Kệ A1`, `Kệ A2`, `Kệ Điện tử`, and `Kệ C1`.
+- Serial-tracked products: Dell Latitude 5440 laptop, Dell P2422H monitor,
+  TP-Link Archer AX55 router.
+- Lot-tracked products: HP 85A ink (with expiration dates), Cat6 network cable.
+- Untracked products: A4 paper, ergonomic office chair; an installation
+  service; an archived product.
+- Custom field `x_warranty_months` on `product.product`.
+- Completed incoming receipts, internal transfers, and a completed delivery,
+  one `assigned` delivery waiting to be shipped, and one `draft` incoming
+  receipt.
 
-Chạy lại seed trên DB đã có dữ liệu sẽ bỏ qua (`SEED_SKIPPED`). Muốn làm
-lại từ đầu, xóa volume bằng `down -v` rồi chạy lại bootstrap + seed.
+Running the seed again on a database that already has data skips it
+(`SEED_SKIPPED`). To start over, remove the volumes with `down -v` and run
+bootstrap + seed again.
 
-## Dừng / xóa môi trường
+## Generate an Odoo API key
+
+Run the following from the repository root and replace the placeholders with
+the values from `dev/odoo19/.env`:
+
+```powershell
+docker compose --env-file dev/odoo19/.env -f dev/odoo19/docker-compose.yml exec -T odoo odoo shell -d <ODOO_DB> --no-http --db_host=db --db_user=<POSTGRES_USER> --db_password=<POSTGRES_PASSWORD>
+```
+
+Then paste the following into the Odoo shell prompt:
+
+```python
+key = env["res.users.apikeys"].with_user(2)._generate("rpc", "odoo-mcp-dev", None)
+env.cr.commit()
+print(key)
+```
+
+Copy the printed key (it is only shown this way; do not commit it) into
+`ODOO_API_KEY` for the MCP server. User id `2` is the default admin user.
+
+## Stop / remove the environment
 
 ```powershell
 docker compose --env-file dev/odoo19/.env -f dev/odoo19/docker-compose.yml down
 ```
 
-Thêm `-v` để xóa luôn dữ liệu Postgres/Odoo.
+Add `-v` to also delete the Postgres/Odoo data volumes.

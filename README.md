@@ -179,13 +179,16 @@ product or by name/ref; `product_qty` is Odoo's current quantity for that lot.
   from driving a parent location's quant negative when stock sits on a child
   shelf.
 - `validate_transfer` accepts only `assigned` transfers and does not handle
-  wizards or backorders. If a move's demand exceeds its reserved quantity, or
-  Odoo returns a wizard dict, the tool returns a safe error instead.
+  wizards or backorders. Each move's done `quantity` must equal its demand
+  `product_uom_qty` (within 1e-6), and demand must be `> 0`; shortages or
+  over-quantities are rejected. If Odoo returns a wizard dict, the tool returns
+  a safe error instead.
 
 ### Custom fields and model discovery
 
 `describe_model` calls `fields_get` on an allowlist of Inventory models and
-caches the result per process:
+caches the result per `InventoryService` instance (effectively per server
+lifespan/process in normal CLI runs):
 
 `product.product`, `product.template`, `stock.quant`, `stock.picking`,
 `stock.move`, `stock.move.line`, `stock.lot`, `stock.warehouse`,

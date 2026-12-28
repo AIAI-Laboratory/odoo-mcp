@@ -2122,7 +2122,9 @@ class InventoryService:
                 raise OdooNotFoundError(f"stock.warehouse {warehouse_id} not found")
             stock_location_id = _ref_id(warehouse_row.get("lot_stock_id"))
             if stock_location_id is None:
-                raise OdooNotFoundError(f"stock.warehouse {warehouse_id} not found")
+                raise OperationError(
+                    f"Warehouse {warehouse_id} has no stock location (lot_stock_id)"
+                )
             domain.append(("location_id", "child_of", stock_location_id))
         if location_id is None:
             domain.append(("location_id.usage", "=", "internal"))
@@ -2218,10 +2220,11 @@ class InventoryService:
         Returns:
             Warehouse summaries ordered by id.
         """
+        fields = await self._present_fields("stock.warehouse", _WAREHOUSE_FIELDS, [])
         rows_result = await self._client.call(
             "stock.warehouse",
             "search_read",
-            fields=list(_WAREHOUSE_FIELDS),
+            fields=fields,
             order="id",
         )
         warehouses: list[Warehouse] = []

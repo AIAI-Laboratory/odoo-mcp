@@ -178,6 +178,46 @@ async def test_error_maps_and_strips_debug(caplog, status, body, exc_type, text)
     assert "key123" not in caplog.text
 
 
+async def test_error_message_and_debug_redact_api_key(caplog):
+    def handler(request):
+        return httpx.Response(
+            401,
+            json={
+                "name": "odoo.exceptions.AccessError",
+                "message": "Invalid apikey key123 for user",
+                "debug": "TRACE with key123",
+            },
+        )
+
+    caplog.set_level(logging.DEBUG, logger="odoo_mcp.client")
+    async with make_client(handler) as client:
+        with pytest.raises(OdooAuthError) as info:
+            await client.call("stock.picking", "button_validate", ids=[1])
+    assert str(info.value) == "Invalid apikey *** for user"
+    assert "key123" not in str(info.value)
+    assert "key123" not in caplog.text
+    assert "TRACE with ***" in caplog.text
+
+
+async def test_empty_secret_does_not_corrupt_error_or_debug(caplog):
+    def handler(request):
+        return httpx.Response(
+            400,
+            json={"name": "UserError", "message": "Bad request", "debug": "TRACE"},
+        )
+
+    caplog.set_level(logging.DEBUG, logger="odoo_mcp.client")
+    async with Json2Client(
+        "https://odoo.example.com/",
+        SecretStr(""),
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(OdooValidationError) as info:
+            await client.call("res.partner", "search_count", domain=[])
+    assert str(info.value) == "Bad request"
+    assert "TRACE" in caplog.text
+
+
 async def test_timeout_maps_to_connection_error():
     def handler(request):
         raise httpx.ReadTimeout("slow", request=request)

@@ -86,3 +86,16 @@ def test_invalid_values_rejected(monkeypatch, key, value):
     monkeypatch.setenv(key, value)
     with pytest.raises(ValidationError):
         make_settings()
+
+
+def test_empty_api_key_rejected_with_value_free_error(monkeypatch):
+    from odoo_mcp.__main__ import _config_error_summary
+
+    monkeypatch.setenv("ODOO_URL", "http://localhost:8069")
+    monkeypatch.setenv("ODOO_API_KEY", "")
+    with pytest.raises(ValidationError) as info:
+        make_settings()
+    summary = _config_error_summary(info.value)
+    assert "odoo_api_key" in summary
+    assert "at least 1" in summary
+    assert "input" not in summary.lower()

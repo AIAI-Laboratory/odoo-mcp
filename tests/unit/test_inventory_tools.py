@@ -109,8 +109,10 @@ async def test_read_only_mode_hides_write_tools_and_sets_annotations():
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is True
         assert tool.annotations.destructive_hint is False
+        assert tool.annotations.idempotent_hint is True
         assert tool.annotations.open_world_hint is False
         assert tool.description
+        assert "ctx:" not in tool.description
         assert "ctx" not in tool.input_schema.get("properties", {})
 
     writable_server = make_server(service, read_only=False)
@@ -123,17 +125,22 @@ async def test_read_only_mode_hides_write_tools_and_sets_annotations():
         assert by_name[name].annotations is not None
         assert by_name[name].annotations.read_only_hint is False
         assert by_name[name].annotations.destructive_hint is True
+        assert by_name[name].annotations.idempotent_hint is False
         assert by_name[name].annotations.open_world_hint is False
     for name in ("create_product", "create_transfer"):
         assert by_name[name].annotations is not None
         assert by_name[name].annotations.read_only_hint is False
         assert by_name[name].annotations.destructive_hint is False
+        assert by_name[name].annotations.idempotent_hint is False
         assert by_name[name].annotations.open_world_hint is False
     assert by_name["update_product"].annotations is not None
     assert by_name["update_product"].annotations.read_only_hint is False
+    assert by_name["update_product"].annotations.destructive_hint is False
+    assert by_name["update_product"].annotations.idempotent_hint is True
     assert by_name["update_product"].annotations.open_world_hint is False
     for tool in tools:
         assert tool.description
+        assert "ctx:" not in tool.description
         assert "ctx" not in tool.input_schema.get("properties", {})
     for stub in vars(service).values():
         stub.assert_not_awaited()

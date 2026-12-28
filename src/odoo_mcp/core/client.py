@@ -169,12 +169,19 @@ class Json2Client:
             parsed = None
         if isinstance(parsed, dict):
             body = parsed
+        secret = self._api_key.get_secret_value()
         name = str(body.get("name") or "")
         message = str(body.get("message") or name or f"HTTP {status}")
         debug = body.get("debug")
+        redacted_debug = str(debug) if debug else ""
+        if secret:
+            message = message.replace(secret, "***")
+            if debug:
+                redacted_debug = redacted_debug.replace(secret, "***")
         if debug:
-            redacted = str(debug).replace(self._api_key.get_secret_value(), "***")
-            logger.debug("Odoo error response %s (%s): %s", status, name, redacted)
+            logger.debug(
+                "Odoo error response %s (%s): %s", status, name, redacted_debug
+            )
         error_type: type[OdooError]
         if status in (401, 403):
             error_type = OdooAuthError

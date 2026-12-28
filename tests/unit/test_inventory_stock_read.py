@@ -1,7 +1,7 @@
 import pytest
 from conftest import FakeOdooClient
 
-from odoo_mcp.core.errors import OdooNotFoundError
+from odoo_mcp.core.errors import OdooNotFoundError, OperationError
 from odoo_mcp.core.schemas import RecordRef
 from odoo_mcp.domains.inventory.models import (
     Location,
@@ -364,6 +364,22 @@ async def test_get_stock_levels_filters_and_explicit_location():
 
     assert find_calls(missing_client, "search_read", "stock.quant") == []
 
+    def no_stock_location_handler(call):
+        if call.model == "stock.quant" and call.method == "fields_get":
+            return quant_metadata()
+        if call.model == "stock.warehouse" and call.method == "read":
+            return [{"id": 7, "lot_stock_id": False}]
+        raise AssertionError(f"unexpected call {call.model} {call.method}")
+
+    no_location_client = FakeOdooClient(no_stock_location_handler)
+    no_location_service = InventoryService(no_location_client)
+
+    with pytest.raises(OperationError) as info:
+        await no_location_service.get_stock_levels(warehouse_id=7)
+    assert "no stock location" in str(info.value)
+    assert "lot_stock_id" in str(info.value)
+    assert find_calls(no_location_client, "search_read", "stock.quant") == []
+
 
 async def test_list_warehouses():
     rows = [
@@ -381,7 +397,23 @@ async def test_list_warehouses():
         },
     ]
 
+    def warehouse_metadata(include_code=True):
+        metadata = {
+            "id": {"type": "integer", "string": "ID"},
+            "name": {"type": "char", "string": "Name"},
+            "lot_stock_id": {
+                "type": "many2one",
+                "string": "Stock Location",
+                "relation": "stock.location",
+            },
+        }
+        if include_code:
+            metadata["code"] = {"type": "char", "string": "Short Name"}
+        return metadata
+
     def handler(call):
+        if call.model == "stock.warehouse" and call.method == "fields_get":
+            return warehouse_metadata()
         if call.model == "stock.warehouse" and call.method == "search_read":
             return rows
         raise AssertionError(f"unexpected call {call.model} {call.method}")
@@ -402,6 +434,28 @@ async def test_list_warehouses():
     assert first.name == "Main Warehouse"
     assert first.code == "WH"
     assert first.stock_location == RecordRef(id=5, name="WH/Stock")
+
+    def degraded_handler(call):
+        if call.model == "stock.warehouse" and call.method == "fields_get":
+            return warehouse_metadata(include_code=False)
+        if call.model == "stock.warehouse" and call.method == "search_read":
+            return [
+                {"id": 1, "name": "Main Warehouse", "lot_stock_id": [5, "WH/Stock"]}
+            ]
+        raise AssertionError(f"unexpected call {call.model} {call.method}")
+
+    degraded_client = FakeOdooClient(degraded_handler)
+    degraded = await InventoryService(degraded_client).list_warehouses()
+    degraded_reads = find_calls(degraded_client, "search_read", "stock.warehouse")
+    assert degraded_reads[0].params["fields"] == ["id", "name", "lot_stock_id"]
+    assert degraded == [
+        Warehouse(
+            id=1,
+            name="Main Warehouse",
+            code=None,
+            stock_location=RecordRef(id=5, name="WH/Stock"),
+        )
+    ]
 
 
 async def test_search_locations_filters():

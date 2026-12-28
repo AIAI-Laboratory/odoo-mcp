@@ -177,7 +177,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
         template ids. Prefer ids over names in follow-up calls.
 
         Args:
-            ctx: Injected MCP context (hidden; not a tool input).
             query: Optional substring matched against name and SKU.
             tracking: Optional tracking filter (``none``, ``lot``, or
                 ``serial``).
@@ -229,7 +228,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
         """Fetch one product by its product.product variant id.
 
         Args:
-            ctx: Injected MCP context (hidden; not a tool input).
             product_id: product.product variant id; prefer this id over
                 a product name in follow-up calls.
             extra_fields: Optional additional fields to validate and
@@ -289,7 +287,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
         Prefer returned lot ids over lot names in follow-up calls.
 
         Args:
-            ctx: Injected MCP context (hidden; not a tool input).
             product_id: Optional product.product variant id filter.
             query: Optional substring matched against lot name and ref.
             limit: Maximum number of results to return.
@@ -378,7 +375,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
         Prefer ids over names in filters and follow-up calls.
 
         Args:
-            ctx: Injected MCP context (hidden; not a tool input).
             product_id: Optional product.product variant id filter.
             warehouse_id: Optional stock.warehouse id filter.
             location_id: Optional stock.location id filter.
@@ -420,9 +416,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
         Prefer returned warehouse ids over warehouse names or codes in
         follow-up calls.
-
-        Args:
-            ctx: Injected MCP context (hidden; not a tool input).
 
         Returns:
             Warehouse summaries ordered by id, including each
@@ -483,7 +476,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
         calls.
 
         Args:
-            ctx: Injected MCP context (hidden; not a tool input).
             warehouse_id: Optional stock.warehouse id filter.
             usage: Optional location usage filter.
             query: Optional substring matched against name and complete
@@ -547,7 +539,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
         calls, such as ``get_transfer`` and ``validate_transfer``.
 
         Args:
-            ctx: Injected MCP context (hidden; not a tool input).
             state: Optional picking state filter.
             query: Optional substring matched against name and origin.
             limit: Maximum number of results to return.
@@ -590,7 +581,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
         Tracked move lines show the lot or serial allocated by Odoo.
 
         Args:
-            ctx: Injected MCP context (hidden; not a tool input).
             picking_id: stock.picking id to fetch.
 
         Returns:
@@ -633,7 +623,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
         ``extra_fields`` or ``extra_values`` for other tools.
 
         Args:
-            ctx: Injected MCP context (hidden; not a tool input).
             model: Odoo model name to describe.
             query: Optional case-insensitive substring matched against
                 field names and labels.
@@ -679,7 +668,7 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ] = "none",
             list_price: Annotated[
                 float,
-                Field(description="Sales price."),
+                Field(description="Sales price.", allow_inf_nan=False),
             ] = 0.0,
             uom_id: Annotated[
                 int | None,
@@ -710,7 +699,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             over names in follow-up calls.
 
             Args:
-                ctx: Injected MCP context (hidden; not a tool input).
                 name: Product name.
                 sku: Optional internal reference written as
                     ``default_code``.
@@ -775,7 +763,7 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ] = None,
             list_price: Annotated[
                 float | None,
-                Field(description="Optional new sales price."),
+                Field(description="Optional new sales price.", allow_inf_nan=False),
             ] = None,
             description: Annotated[
                 str | None,
@@ -799,7 +787,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ``product_id`` is a product.product variant id.
 
             Args:
-                ctx: Injected MCP context (hidden; not a tool input).
                 product_id: product.product variant id to update.
                 name: Optional new product name.
                 sku: Optional new internal reference.
@@ -910,7 +897,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             or ``lot_name``; serial quantity must be 0 or 1.
 
             Args:
-                ctx: Injected MCP context (hidden; not a tool input).
                 product_id: product.product variant id (not a
                     template id).
                 location_id: stock.location id to adjust.
@@ -1023,7 +1009,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             passed to Odoo to create the lot on validation.
 
             Args:
-                ctx: Injected MCP context (hidden; not a tool input).
                 transfer_type: ``incoming``, ``outgoing``, or
                     ``internal``.
                 warehouse_id: stock.warehouse id supplying the
@@ -1089,7 +1074,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             are rejected. Prefer the picking id over a transfer name.
 
             Args:
-                ctx: Injected MCP context (hidden; not a tool input).
                 picking_id: stock.picking id to validate.
 
             Returns:

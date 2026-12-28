@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     odoo_url: AnyHttpUrl
-    odoo_api_key: SecretStr
+    odoo_api_key: SecretStr = Field(min_length=1)
     odoo_database: str | None = None
     odoo_mcp_read_only: bool = True
     odoo_mcp_transport: Literal["stdio", "streamable-http"] = "stdio"

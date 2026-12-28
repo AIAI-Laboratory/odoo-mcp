@@ -1468,11 +1468,18 @@ class InventoryService:
                 raise OperationError(
                     f"Product {product_id} ({product_name}) is not storable"
                 )
+            tracking_value = _str_or_none(product_row.get("tracking")) or "none"
+            product_uom_id = _ref_id(product_row.get("uom_id"))
+            if tracking_value in {"lot", "serial"} and product_uom_id is None:
+                raise OperationError(
+                    f"Product {product_id} ({product_name}) is missing its "
+                    "unit of measure"
+                )
             products[product_id] = _TransferProductInfo(
                 product_id=product_id,
                 name=product_name,
-                tracking=_str_or_none(product_row.get("tracking")) or "none",
-                uom_id=_ref_id(product_row.get("uom_id")),
+                tracking=tracking_value,
+                uom_id=product_uom_id,
             )
 
         plans: list[_TransferLinePlan] = []
@@ -1788,10 +1795,6 @@ class InventoryService:
 
             move_line_vals_list: list[dict[str, Any]] = []
             for plan, allocated_location_id, allocated_quantity in allocation_specs:
-                if plan.uom_id is None:
-                    raise OperationError(
-                        f"Product {plan.product_id} is missing its unit of measure"
-                    )
                 line_vals: dict[str, Any] = {
                     "move_id": move_id_by_product[plan.product_id],
                     "picking_id": picking_id,

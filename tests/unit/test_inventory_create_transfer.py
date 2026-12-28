@@ -867,6 +867,45 @@ async def test_outgoing_insufficient_available_rejected_before_create(monkeypatc
     get_transfer_mock.assert_not_awaited()
 
 
+@pytest.mark.parametrize("uom_case", ["false", "missing"])
+async def test_tracked_product_missing_uom_rejected_before_writing(
+    uom_case, monkeypatch
+):
+    product = make_product(name="Ink", tracking="lot", uom_ref=None)
+    if uom_case == "missing":
+        del product["uom_id"]
+    handler = make_handler(
+        products={1: product},
+        lot_read_by_id={
+            9: {"id": 9, "name": "LOT-1", "product_id": [1, "Ink"]},
+        },
+        quant_rows=[
+            {
+                "location_id": [8, "WH/Stock/Shelf A1"],
+                "quantity": 5,
+                "reserved_quantity": 0,
+            },
+        ],
+        move_rows=[{"id": 80, "product_id": [1, "Ink"]}],
+        auto_move_line_rows=[{"id": 301}],
+    )
+    service, client, _, get_transfer_mock = make_service(handler, monkeypatch)
+
+    with pytest.raises(OperationError, match=r"unit of measure|required field"):
+        await service.create_transfer(
+            transfer_type="outgoing",
+            warehouse_id=1,
+            lines=[TransferLineInput(product_id=1, quantity=1, lot_id=9)],
+        )
+
+    assert find_calls(client, "stock.quant", "search_read") == []
+    assert find_calls(client, "stock.picking", "create") == []
+    assert find_calls(client, "stock.move.line", "create") == []
+    assert find_calls(client, "stock.move.line", "unlink") == []
+    assert find_calls(client, "stock.move", "search_read") == []
+    get_transfer_mock.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "case",
     [

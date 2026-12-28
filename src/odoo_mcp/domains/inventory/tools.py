@@ -1,5 +1,7 @@
 """MCP tool registration for the inventory domain."""
 
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -23,6 +25,7 @@ from odoo_mcp.domains.inventory.models import (
     TransferSummary,
     Warehouse,
 )
+from odoo_mcp.domains.inventory.service import InventoryService
 from odoo_mcp.runtime import AppState
 
 _READ = ToolAnnotations(
@@ -49,6 +52,81 @@ _DESTRUCTIVE = ToolAnnotations(
     idempotent_hint=False,
     open_world_hint=False,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolAudit:
+    """Audit wiring for write tools.
+
+    Attributes:
+        tool: Tool name used in audit records.
+        failure_target: Audit target for failed calls.
+        success_target: Callable mapping a result to the audit
+            target for successful calls.
+        details: Details mapping recorded for every audit record.
+    """
+
+    tool: str
+    failure_target: str
+    success_target: Callable[[Any], str]
+    details: dict[str, Any]
+
+
+async def run_tool_call[T](
+    ctx: Context[AppState],
+    call: Callable[[InventoryService], Awaitable[T]],
+    *,
+    audit: _ToolAudit | None = None,
+) -> T:
+    """Run a service call, resolving the service from ``ctx``.
+
+    Domain errors are mapped to ``ToolError``; when ``audit`` is
+    provided, failures and successes are recorded with the
+    per-tool audit targets.
+
+    Args:
+        ctx: Injected MCP context (hidden; not a tool input).
+        call: Callable that receives the resolved service.
+        audit: Optional per-tool audit wiring.
+
+    Returns:
+        The result of the awaited service call.
+
+    Raises:
+        ToolError: If the service raises ``OdooError`` or
+            ``OperationError``.
+    """
+    service: InventoryService = ctx.request_context.lifespan_context.service
+    try:
+        result = await call(service)
+    except (OdooError, OperationError) as exc:
+        if audit is not None:
+            audit_write(
+                audit.tool,
+                audit.failure_target,
+                success=False,
+                details=audit.details,
+                error=str(exc),
+            )
+        raise ToolError(str(exc)) from exc
+    except Exception as exc:
+        if audit is not None:
+            audit_write(
+                audit.tool,
+                audit.failure_target,
+                success=False,
+                details=audit.details,
+                error=type(exc).__name__,
+            )
+        raise
+    if audit is not None:
+        audit_write(
+            audit.tool,
+            audit.success_target(result),
+            success=True,
+            details=audit.details,
+        )
+    return result
 
 
 def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
@@ -116,18 +194,17 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ToolError: If the inventory service raises ``OdooError`` or
                 ``OperationError``.
         """
-        service = ctx.request_context.lifespan_context.service
-        try:
-            return await service.search_products(
+        return await run_tool_call(
+            ctx,
+            lambda service: service.search_products(
                 query=query,
                 tracking=tracking,
                 include_archived=include_archived,
                 limit=limit,
                 offset=offset,
                 extra_fields=extra_fields,
-            )
-        except (OdooError, OperationError) as exc:
-            raise ToolError(str(exc)) from exc
+            ),
+        )
 
     @mcp.tool(annotations=_READ)
     async def get_product(
@@ -165,14 +242,13 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ToolError: If the inventory service raises ``OdooError`` or
                 ``OperationError``.
         """
-        service = ctx.request_context.lifespan_context.service
-        try:
-            return await service.get_product(
+        return await run_tool_call(
+            ctx,
+            lambda service: service.get_product(
                 product_id=product_id,
                 extra_fields=extra_fields,
-            )
-        except (OdooError, OperationError) as exc:
-            raise ToolError(str(exc)) from exc
+            ),
+        )
 
     @mcp.tool(annotations=_READ)
     async def search_lots(
@@ -228,17 +304,16 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ToolError: If the inventory service raises ``OdooError`` or
                 ``OperationError``.
         """
-        service = ctx.request_context.lifespan_context.service
-        try:
-            return await service.search_lots(
+        return await run_tool_call(
+            ctx,
+            lambda service: service.search_lots(
                 product_id=product_id,
                 query=query,
                 limit=limit,
                 offset=offset,
                 extra_fields=extra_fields,
-            )
-        except (OdooError, OperationError) as exc:
-            raise ToolError(str(exc)) from exc
+            ),
+        )
 
     @mcp.tool(annotations=_READ)
     async def get_stock_levels(
@@ -323,9 +398,9 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ToolError: If the inventory service raises ``OdooError`` or
                 ``OperationError``.
         """
-        service = ctx.request_context.lifespan_context.service
-        try:
-            return await service.get_stock_levels(
+        return await run_tool_call(
+            ctx,
+            lambda service: service.get_stock_levels(
                 product_id=product_id,
                 warehouse_id=warehouse_id,
                 location_id=location_id,
@@ -334,9 +409,8 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
                 limit=limit,
                 offset=offset,
                 extra_fields=extra_fields,
-            )
-        except (OdooError, OperationError) as exc:
-            raise ToolError(str(exc)) from exc
+            ),
+        )
 
     @mcp.tool(annotations=_READ)
     async def list_warehouses(
@@ -358,11 +432,10 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ToolError: If the inventory service raises ``OdooError`` or
                 ``OperationError``.
         """
-        service = ctx.request_context.lifespan_context.service
-        try:
-            return await service.list_warehouses()
-        except (OdooError, OperationError) as exc:
-            raise ToolError(str(exc)) from exc
+        return await run_tool_call(
+            ctx,
+            lambda service: service.list_warehouses(),
+        )
 
     @mcp.tool(annotations=_READ)
     async def search_locations(
@@ -427,18 +500,17 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ToolError: If the inventory service raises ``OdooError`` or
                 ``OperationError``.
         """
-        service = ctx.request_context.lifespan_context.service
-        try:
-            return await service.search_locations(
+        return await run_tool_call(
+            ctx,
+            lambda service: service.search_locations(
                 warehouse_id=warehouse_id,
                 usage=usage,
                 query=query,
                 limit=limit,
                 offset=offset,
                 extra_fields=extra_fields,
-            )
-        except (OdooError, OperationError) as exc:
-            raise ToolError(str(exc)) from exc
+            ),
+        )
 
     @mcp.tool(annotations=_READ)
     async def search_transfers(
@@ -490,17 +562,16 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ToolError: If the inventory service raises ``OdooError`` or
                 ``OperationError``.
         """
-        service = ctx.request_context.lifespan_context.service
-        try:
-            return await service.search_transfers(
+        return await run_tool_call(
+            ctx,
+            lambda service: service.search_transfers(
                 state=state,
                 query=query,
                 limit=limit,
                 offset=offset,
                 extra_fields=extra_fields,
-            )
-        except (OdooError, OperationError) as exc:
-            raise ToolError(str(exc)) from exc
+            ),
+        )
 
     @mcp.tool(annotations=_READ)
     async def get_transfer(
@@ -529,11 +600,10 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ToolError: If the inventory service raises ``OdooError`` or
                 ``OperationError``.
         """
-        service = ctx.request_context.lifespan_context.service
-        try:
-            return await service.get_transfer(picking_id=picking_id)
-        except (OdooError, OperationError) as exc:
-            raise ToolError(str(exc)) from exc
+        return await run_tool_call(
+            ctx,
+            lambda service: service.get_transfer(picking_id=picking_id),
+        )
 
     @mcp.tool(annotations=_READ)
     async def describe_model(
@@ -575,11 +645,10 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             ToolError: If the inventory service raises ``OdooError`` or
                 ``OperationError``.
         """
-        service = ctx.request_context.lifespan_context.service
-        try:
-            return await service.describe_model(model=model, query=query)
-        except (OdooError, OperationError) as exc:
-            raise ToolError(str(exc)) from exc
+        return await run_tool_call(
+            ctx,
+            lambda service: service.describe_model(model=model, query=query),
+        )
 
     if not read_only:
 
@@ -660,14 +729,14 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
                 ToolError: If the inventory service raises ``OdooError``
                     or ``OperationError``.
             """
-            service = ctx.request_context.lifespan_context.service
             details: dict[str, Any] = {
                 "name": name,
                 "sku": sku,
                 "tracking": tracking,
             }
-            try:
-                result = await service.create_product(
+            result = await run_tool_call(
+                ctx,
+                lambda service: service.create_product(
                     name=name,
                     sku=sku,
                     product_type=product_type,
@@ -676,30 +745,13 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
                     list_price=list_price,
                     uom_id=uom_id,
                     extra_values=extra_values,
-                )
-            except (OdooError, OperationError) as exc:
-                audit_write(
-                    "create_product",
-                    "product:new",
-                    success=False,
+                ),
+                audit=_ToolAudit(
+                    tool="create_product",
+                    failure_target="product:new",
+                    success_target=lambda result: f"product:{result.id}",
                     details=details,
-                    error=str(exc),
-                )
-                raise ToolError(str(exc)) from exc
-            except Exception as exc:
-                audit_write(
-                    "create_product",
-                    "product:new",
-                    success=False,
-                    details=details,
-                    error=type(exc).__name__,
-                )
-                raise
-            audit_write(
-                "create_product",
-                f"product:{result.id}",
-                success=True,
-                details=details,
+                ),
             )
             return result
 
@@ -763,7 +815,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
                 ToolError: If the inventory service raises ``OdooError``
                     or ``OperationError``.
             """
-            service = ctx.request_context.lifespan_context.service
             details: dict[str, Any] = {}
             if name is not None:
                 details["name"] = name
@@ -776,38 +827,22 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
             if extra_values:
                 details["extra_value_fields"] = sorted(extra_values)
             target = f"product:{product_id}"
-            try:
-                result = await service.update_product(
+            result = await run_tool_call(
+                ctx,
+                lambda service: service.update_product(
                     product_id=product_id,
                     name=name,
                     sku=sku,
                     list_price=list_price,
                     description=description,
                     extra_values=extra_values,
-                )
-            except (OdooError, OperationError) as exc:
-                audit_write(
-                    "update_product",
-                    target,
-                    success=False,
+                ),
+                audit=_ToolAudit(
+                    tool="update_product",
+                    failure_target=target,
+                    success_target=lambda result: target,
                     details=details,
-                    error=str(exc),
-                )
-                raise ToolError(str(exc)) from exc
-            except Exception as exc:
-                audit_write(
-                    "update_product",
-                    target,
-                    success=False,
-                    details=details,
-                    error=type(exc).__name__,
-                )
-                raise
-            audit_write(
-                "update_product",
-                target,
-                success=True,
-                details=details,
+                ),
             )
             return result
 
@@ -893,7 +928,6 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
                 ToolError: If the inventory service raises ``OdooError``
                     or ``OperationError``.
             """
-            service = ctx.request_context.lifespan_context.service
             details: dict[str, Any] = {
                 "quantity": quantity,
                 "lot_id": lot_id,
@@ -901,38 +935,22 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
                 "reason": reason,
             }
             target = f"product:{product_id} location:{location_id}"
-            try:
-                result = await service.adjust_stock(
+            result = await run_tool_call(
+                ctx,
+                lambda service: service.adjust_stock(
                     product_id=product_id,
                     location_id=location_id,
                     quantity=quantity,
                     lot_id=lot_id,
                     lot_name=lot_name,
                     reason=reason,
-                )
-            except (OdooError, OperationError) as exc:
-                audit_write(
-                    "adjust_stock",
-                    target,
-                    success=False,
+                ),
+                audit=_ToolAudit(
+                    tool="adjust_stock",
+                    failure_target=target,
+                    success_target=lambda result: target,
                     details=details,
-                    error=str(exc),
-                )
-                raise ToolError(str(exc)) from exc
-            except Exception as exc:
-                audit_write(
-                    "adjust_stock",
-                    target,
-                    success=False,
-                    details=details,
-                    error=type(exc).__name__,
-                )
-                raise
-            audit_write(
-                "adjust_stock",
-                target,
-                success=True,
-                details=details,
+                ),
             )
             return result
 
@@ -1027,16 +1045,15 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
                 ToolError: If the inventory service raises ``OdooError``
                     or ``OperationError``.
             """
-            service = ctx.request_context.lifespan_context.service
             details: dict[str, Any] = {
                 "transfer_type": transfer_type,
                 "warehouse_id": warehouse_id,
                 "line_count": len(lines),
                 "origin": origin,
             }
-            failure_target = f"warehouse:{warehouse_id}"
-            try:
-                result = await service.create_transfer(
+            result = await run_tool_call(
+                ctx,
+                lambda service: service.create_transfer(
                     transfer_type=transfer_type,
                     warehouse_id=warehouse_id,
                     lines=lines,
@@ -1044,30 +1061,13 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
                     destination_location_id=destination_location_id,
                     origin=origin,
                     note=note,
-                )
-            except (OdooError, OperationError) as exc:
-                audit_write(
-                    "create_transfer",
-                    failure_target,
-                    success=False,
+                ),
+                audit=_ToolAudit(
+                    tool="create_transfer",
+                    failure_target=f"warehouse:{warehouse_id}",
+                    success_target=lambda result: f"picking:{result.id}",
                     details=details,
-                    error=str(exc),
-                )
-                raise ToolError(str(exc)) from exc
-            except Exception as exc:
-                audit_write(
-                    "create_transfer",
-                    failure_target,
-                    success=False,
-                    details=details,
-                    error=type(exc).__name__,
-                )
-                raise
-            audit_write(
-                "create_transfer",
-                f"picking:{result.id}",
-                success=True,
-                details=details,
+                ),
             )
             return result
 
@@ -1099,33 +1099,16 @@ def register_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
                 ToolError: If the inventory service raises ``OdooError``
                     or ``OperationError``.
             """
-            service = ctx.request_context.lifespan_context.service
             details: dict[str, Any] = {"picking_id": picking_id}
             target = f"picking:{picking_id}"
-            try:
-                result = await service.validate_transfer(picking_id=picking_id)
-            except (OdooError, OperationError) as exc:
-                audit_write(
-                    "validate_transfer",
-                    target,
-                    success=False,
+            result = await run_tool_call(
+                ctx,
+                lambda service: service.validate_transfer(picking_id=picking_id),
+                audit=_ToolAudit(
+                    tool="validate_transfer",
+                    failure_target=target,
+                    success_target=lambda result: target,
                     details=details,
-                    error=str(exc),
-                )
-                raise ToolError(str(exc)) from exc
-            except Exception as exc:
-                audit_write(
-                    "validate_transfer",
-                    target,
-                    success=False,
-                    details=details,
-                    error=type(exc).__name__,
-                )
-                raise
-            audit_write(
-                "validate_transfer",
-                target,
-                success=True,
-                details=details,
+                ),
             )
             return result

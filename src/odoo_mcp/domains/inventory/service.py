@@ -191,6 +191,20 @@ def _ref_id(value: Any) -> int | None:
     return None
 
 
+def _has_reference(value: Any) -> bool:
+    """Return whether an Odoo many2one value references a record.
+
+    Args:
+        value: Raw Odoo value, typically ``[id, name]`` or ``False``.
+
+    Returns:
+        ``True`` when the value carries a record id, otherwise ``False``.
+    """
+    if _ref_id(value) is not None:
+        return True
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _first_id(value: Any) -> int:
     """Extract the first id from an Odoo create/search result.
 
@@ -971,6 +985,266 @@ class InventoryService:
         return await self.get_product(
             product_id,
             extra_fields=list(extras) if extras else None,
+        )
+
+    async def adjust_stock(
+        self,
+        *,
+        product_id: int,
+        location_id: int,
+        quantity: float,
+        lot_id: int | None = None,
+        lot_name: str | None = None,
+        reason: str | None = None,
+    ) -> StockLevel:
+        """Set the inventory quantity of a product at a location.
+
+        This is intentionally multi-call and non-atomic: it may create
+        a lot, create or write a quant, apply the inventory, and read
+        the quant back.
+
+        Args:
+            product_id: ``product.product`` variant id.
+            location_id: ``stock.location`` id to adjust.
+            quantity: Absolute inventory quantity; must be >= 0, and
+                only 0 or 1 for serial-tracked products.
+            lot_id: Existing ``stock.lot`` id for tracked products.
+            lot_name: Lot or serial name for tracked products; an
+                existing lot is reused, otherwise a new lot is created.
+            reason: Audit-only reason recorded by the tool layer. The
+                service accepts and ignores it; it is never sent to Odoo.
+
+        Returns:
+            The stock level read back after applying the inventory.
+
+        Raises:
+            OperationError: When the product is not storable, lot or
+                quantity rules are violated, multiple or owned quants
+                are found, or Odoo returns a wizard instead of applying
+                the inventory.
+            OdooNotFoundError: When the product, location or lot does
+                not exist.
+        """
+        # reason is audit-only and must never be sent to Odoo.
+        product_rows = await self._client.call(
+            "product.product",
+            "read",
+            ids=[product_id],
+            fields=["id", "name", "type", "is_storable", "tracking"],
+        )
+        if not isinstance(product_rows, list) or not product_rows:
+            raise OdooNotFoundError(f"product.product {product_id} not found")
+        product_row = product_rows[0]
+        if not isinstance(product_row, dict):
+            raise OdooNotFoundError(f"product.product {product_id} not found")
+        if (
+            product_row.get("type") != "consu"
+            or _bool_or_none(product_row.get("is_storable")) is not True
+        ):
+            raise OperationError(f"Product {product_id} is not storable")
+
+        location_rows = await self._client.call(
+            "stock.location",
+            "read",
+            ids=[location_id],
+            fields=["id", "name", "complete_name", "usage", "company_id"],
+        )
+        if not isinstance(location_rows, list) or not location_rows:
+            raise OdooNotFoundError(f"stock.location {location_id} not found")
+        location_row = location_rows[0]
+        if not isinstance(location_row, dict):
+            raise OdooNotFoundError(f"stock.location {location_id} not found")
+
+        if quantity < 0:
+            raise OperationError("Quantity must be >= 0")
+        tracking = _str_or_none(product_row.get("tracking")) or "none"
+        if tracking == "none":
+            if lot_id is not None or lot_name is not None:
+                raise OperationError(
+                    "Untracked product does not accept lot_id or lot_name"
+                )
+        elif tracking in {"lot", "serial"}:
+            if (lot_id is None) == (lot_name is None):
+                raise OperationError(
+                    "Exactly one of lot_id or lot_name is required for tracked products"
+                )
+            if tracking == "serial" and quantity != 0 and quantity != 1:
+                raise OperationError("Serial quantity must be 0 or 1")
+        else:
+            raise OperationError(
+                f"Unsupported tracking '{tracking}' for product {product_id}"
+            )
+
+        lot_ref: RecordRef | None = None
+        if lot_id is not None:
+            lot_rows = await self._client.call(
+                "stock.lot",
+                "read",
+                ids=[lot_id],
+                fields=["id", "name", "product_id"],
+            )
+            if not isinstance(lot_rows, list) or not lot_rows:
+                raise OdooNotFoundError(f"stock.lot {lot_id} not found")
+            lot_row = lot_rows[0]
+            if not isinstance(lot_row, dict):
+                raise OdooNotFoundError(f"stock.lot {lot_id} not found")
+            if _ref_id(lot_row.get("product_id")) != product_id:
+                raise OperationError(
+                    f"Lot {lot_id} does not belong to product {product_id}"
+                )
+            lot_ref = RecordRef(
+                id=_row_id(lot_row) or lot_id,
+                name=str(lot_row.get("name") or ""),
+            )
+        elif lot_name is not None:
+            stripped_name = lot_name.strip()
+            if not stripped_name:
+                raise OperationError("lot_name must not be empty")
+            lot_rows = await self._client.call(
+                "stock.lot",
+                "search_read",
+                domain=[("name", "=", stripped_name), ("product_id", "=", product_id)],
+                fields=["id", "name", "product_id"],
+                limit=1,
+            )
+            if isinstance(lot_rows, list) and lot_rows:
+                existing_lot_row = lot_rows[0]
+                if isinstance(existing_lot_row, dict):
+                    lot_ref = RecordRef(
+                        id=_row_id(existing_lot_row),
+                        name=str(existing_lot_row.get("name") or stripped_name),
+                    )
+            if lot_ref is None:
+                lot_vals: dict[str, Any] = {
+                    "name": stripped_name,
+                    "product_id": product_id,
+                }
+                company_id = _ref_id(location_row.get("company_id"))
+                if company_id is not None:
+                    lot_vals["company_id"] = company_id
+                lot_create_result = await self._client.call(
+                    "stock.lot",
+                    "create",
+                    vals_list=[lot_vals],
+                )
+                lot_ref = RecordRef(
+                    id=_first_id(lot_create_result),
+                    name=stripped_name,
+                )
+
+        quant_domain: list[Any] = [
+            ("product_id", "=", product_id),
+            ("location_id", "=", location_id),
+            ("lot_id", "=", lot_ref.id if lot_ref is not None else False),
+        ]
+        quant_rows_result = await self._client.call(
+            "stock.quant",
+            "search_read",
+            domain=quant_domain,
+            fields=[
+                "id",
+                "product_id",
+                "location_id",
+                "lot_id",
+                "owner_id",
+                "package_id",
+            ],
+        )
+        quant_rows: list[dict[str, Any]] = []
+        if isinstance(quant_rows_result, list):
+            quant_rows = [row for row in quant_rows_result if isinstance(row, dict)]
+        if len(quant_rows) > 1:
+            raise OperationError("Multiple quants found for product, location and lot")
+
+        inventory_quantity = float(quantity)
+        if quant_rows:
+            existing_quant_row = quant_rows[0]
+            if _has_reference(existing_quant_row.get("owner_id")) or _has_reference(
+                existing_quant_row.get("package_id")
+            ):
+                raise OperationError("Quant with owner or package cannot be adjusted")
+            quant_id = _row_id(existing_quant_row)
+            await self._client.call(
+                "stock.quant",
+                "write",
+                ids=[quant_id],
+                vals={
+                    "inventory_quantity": inventory_quantity,
+                    "inventory_quantity_set": True,
+                },
+            )
+        else:
+            quant_vals: dict[str, Any] = {
+                "product_id": product_id,
+                "location_id": location_id,
+                "inventory_quantity": inventory_quantity,
+                "inventory_quantity_set": True,
+            }
+            if lot_ref is not None:
+                quant_vals["lot_id"] = lot_ref.id
+            quant_create_result = await self._client.call(
+                "stock.quant",
+                "create",
+                vals_list=[quant_vals],
+            )
+            quant_id = _first_id(quant_create_result)
+
+        apply_result = await self._client.call(
+            "stock.quant",
+            "action_apply_inventory",
+            ids=[quant_id],
+        )
+        if isinstance(apply_result, dict):
+            raise OperationError(
+                "Odoo returned wizard "
+                f"'{apply_result.get('res_model')}' instead of applying "
+                "the inventory"
+            )
+
+        quant_rows_read = await self._client.call(
+            "stock.quant",
+            "read",
+            ids=[quant_id],
+            fields=[
+                "id",
+                "product_id",
+                "location_id",
+                "lot_id",
+                "quantity",
+                "reserved_quantity",
+                "available_quantity",
+            ],
+        )
+        if not isinstance(quant_rows_read, list) or not quant_rows_read:
+            raise OdooNotFoundError(f"stock.quant {quant_id} not found")
+        quant_read_row = quant_rows_read[0]
+        if not isinstance(quant_read_row, dict):
+            raise OdooNotFoundError(f"stock.quant {quant_id} not found")
+
+        read_quantity = _float_or_zero(quant_read_row.get("quantity"))
+        read_reserved_quantity = _float_or_zero(quant_read_row.get("reserved_quantity"))
+        available_quantity = _float_or_none(quant_read_row.get("available_quantity"))
+        return StockLevel(
+            product=_ref(quant_read_row.get("product_id"))
+            or RecordRef(
+                id=product_id,
+                name=str(product_row.get("name") or ""),
+            ),
+            location=_ref(quant_read_row.get("location_id"))
+            or RecordRef(
+                id=location_id,
+                name=str(
+                    location_row.get("complete_name") or location_row.get("name") or ""
+                ),
+            ),
+            lot=_ref(quant_read_row.get("lot_id")) or lot_ref,
+            quantity=read_quantity,
+            reserved_quantity=read_reserved_quantity,
+            available_quantity=(
+                available_quantity
+                if available_quantity is not None
+                else read_quantity - read_reserved_quantity
+            ),
         )
 
     async def search_lots(

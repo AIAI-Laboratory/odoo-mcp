@@ -1825,6 +1825,163 @@ class InventoryService:
 
         return await self.get_transfer(picking_id)
 
+    async def validate_transfer(self, picking_id: int) -> TransferDetail:
+        """Validate an assigned transfer and return its final state.
+
+        Args:
+            picking_id: ``stock.picking`` id to validate.
+
+        Returns:
+            The detailed transfer read back after validation.
+
+        Raises:
+            OperationError: When the transfer is not assigned, has no
+                moves, a move quantity differs from its demand, a tracked
+                move line is missing its lot or serial, Odoo returns a
+                wizard, or the transfer is not done afterwards.
+            OdooNotFoundError: When the transfer does not exist.
+        """
+        picking_rows = await self._client.call(
+            "stock.picking",
+            "read",
+            ids=[picking_id],
+            fields=["id", "name", "state"],
+        )
+        if not isinstance(picking_rows, list) or not picking_rows:
+            raise OdooNotFoundError(f"stock.picking {picking_id} not found")
+        picking_row = picking_rows[0]
+        if not isinstance(picking_row, dict):
+            raise OdooNotFoundError(f"stock.picking {picking_id} not found")
+        state = _str_or_none(picking_row.get("state"))
+        if state != "assigned":
+            raise OperationError(
+                f"Transfer {picking_id} is in state '{state}'; only assigned "
+                "transfers can be validated"
+            )
+
+        move_rows_result = await self._client.call(
+            "stock.move",
+            "search_read",
+            domain=[("picking_id", "=", picking_id)],
+            fields=["id", "product_id", "product_uom_qty", "quantity"],
+            order="id",
+        )
+        move_rows: list[dict[str, Any]] = []
+        if isinstance(move_rows_result, list):
+            move_rows = [row for row in move_rows_result if isinstance(row, dict)]
+        if not move_rows:
+            raise OperationError(f"Transfer {picking_id} has no moves to validate")
+
+        product_id_set: set[int] = set()
+        for move_row in move_rows:
+            move_product_id = _ref_id(move_row.get("product_id"))
+            if move_product_id is not None:
+                product_id_set.add(move_product_id)
+        product_ids = sorted(product_id_set)
+        tracking_by_product: dict[int, str] = {}
+        name_by_product: dict[int, str] = {}
+        if product_ids:
+            product_rows_result = await self._client.call(
+                "product.product",
+                "read",
+                ids=product_ids,
+                fields=["id", "name", "tracking"],
+            )
+            if isinstance(product_rows_result, list):
+                for product_row in product_rows_result:
+                    if isinstance(product_row, dict):
+                        product_row_id = _row_id(product_row)
+                        tracking_by_product[product_row_id] = (
+                            _str_or_none(product_row.get("tracking")) or "none"
+                        )
+                        name_by_product[product_row_id] = str(
+                            product_row.get("name") or ""
+                        )
+
+        for move_row in move_rows:
+            move_product_ref = _ref(move_row.get("product_id"))
+            if move_product_ref is not None:
+                move_product_id = move_product_ref.id
+            else:
+                move_product_id = _ref_id(move_row.get("product_id")) or 0
+            product_name = name_by_product.get(move_product_id) or (
+                move_product_ref.name if move_product_ref is not None else ""
+            )
+            demand = _float_or_zero(move_row.get("product_uom_qty"))
+            actual = _float_or_zero(move_row.get("quantity"))
+            if demand <= 0 or abs(actual - demand) > 1e-6:
+                raise OperationError(
+                    f"Transfer {picking_id} quantity mismatch for product "
+                    f"{move_product_id} ({product_name}): demand {demand:g}, "
+                    f"actual {actual:g}; check stock and lots before validating"
+                )
+
+        line_rows_result = await self._client.call(
+            "stock.move.line",
+            "search_read",
+            domain=[("picking_id", "=", picking_id)],
+            fields=["id", "product_id", "lot_id", "lot_name", "quantity"],
+            order="id",
+        )
+        if isinstance(line_rows_result, list):
+            for line_row in line_rows_result:
+                if not isinstance(line_row, dict):
+                    continue
+                if _float_or_zero(line_row.get("quantity")) <= 0:
+                    continue
+                line_product_ref = _ref(line_row.get("product_id"))
+                if line_product_ref is not None:
+                    line_product_id = line_product_ref.id
+                else:
+                    line_product_id = _ref_id(line_row.get("product_id")) or 0
+                if tracking_by_product.get(line_product_id, "none") == "none":
+                    continue
+                lot_name = _str_or_none(line_row.get("lot_name"))
+                if _has_reference(line_row.get("lot_id")) or (
+                    lot_name is not None and lot_name.strip()
+                ):
+                    continue
+                product_name = name_by_product.get(line_product_id) or (
+                    line_product_ref.name if line_product_ref is not None else ""
+                )
+                raise OperationError(
+                    f"Tracked product {line_product_id} ({product_name}) move "
+                    "line is missing its lot/serial; set a lot or serial "
+                    "before validating"
+                )
+
+        validate_result = await self._client.call(
+            "stock.picking",
+            "button_validate",
+            ids=[picking_id],
+        )
+        if isinstance(validate_result, dict):
+            raise OperationError(
+                "Odoo returned wizard "
+                f"'{validate_result.get('res_model')}' instead of validating "
+                f"transfer {picking_id}"
+            )
+
+        final_rows = await self._client.call(
+            "stock.picking",
+            "read",
+            ids=[picking_id],
+            fields=["state"],
+        )
+        final_state: str | None = None
+        if (
+            isinstance(final_rows, list)
+            and final_rows
+            and isinstance(final_rows[0], dict)
+        ):
+            final_state = _str_or_none(final_rows[0].get("state"))
+        if final_state != "done":
+            raise OperationError(
+                f"Transfer {picking_id} did not complete validation "
+                f"(state: {final_state})"
+            )
+        return await self.get_transfer(picking_id)
+
     async def search_lots(
         self,
         *,

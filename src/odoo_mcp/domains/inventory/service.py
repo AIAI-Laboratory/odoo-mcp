@@ -1,6 +1,7 @@
 """Inventory service: business logic for product, lot and stock reads."""
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from odoo_mcp.core.client import OdooClient
@@ -17,6 +18,7 @@ from odoo_mcp.domains.inventory.models import (
     ProductSummary,
     StockLevel,
     TransferDetail,
+    TransferLineInput,
     TransferSummary,
     Warehouse,
 )
@@ -438,6 +440,38 @@ def _move_line_from_row(row: Mapping[str, Any]) -> MoveLine:
         location=_ref(row.get("location_id")),
         location_dest=_ref(row.get("location_dest_id")),
     )
+
+
+@dataclass
+class _TransferProductInfo:
+    """Parsed ``product.product`` data needed to plan transfer lines."""
+
+    product_id: int
+    name: str
+    tracking: str
+    uom_id: int | None
+
+
+@dataclass
+class _TransferLinePlan:
+    """Validated transfer line with its resolved lot reference."""
+
+    product_id: int
+    product_name: str
+    tracking: str
+    uom_id: int | None
+    quantity: float
+    lot_id: int | None
+    lot_name: str | None
+    lot_display_name: str | None
+
+
+@dataclass
+class _AvailableBucket:
+    """Available quantity for one product and lot at one location."""
+
+    location_id: int
+    quantity: float
 
 
 class InventoryService:
@@ -1246,6 +1280,547 @@ class InventoryService:
                 else read_quantity - read_reserved_quantity
             ),
         )
+
+    async def create_transfer(
+        self,
+        *,
+        transfer_type: str,
+        warehouse_id: int,
+        lines: Sequence[TransferLineInput],
+        source_location_id: int | None = None,
+        destination_location_id: int | None = None,
+        origin: str | None = None,
+        note: str | None = None,
+    ) -> TransferDetail:
+        """Create a transfer, allocating tracked lines to real locations.
+
+        Untracked products keep the move lines Odoo creates automatically.
+        Tracked outgoing and internal lines are allocated against actual
+        quants in the source location subtree, and each allocation becomes
+        an explicit move line at the child location that holds the stock.
+        Tracked incoming lines get explicit move lines too: a new lot name
+        is passed as ``lot_name`` so Odoo creates the lot on validation.
+
+        Args:
+            transfer_type: ``"incoming"``, ``"outgoing"`` or ``"internal"``.
+            warehouse_id: ``stock.warehouse`` id supplying the picking type.
+            lines: Transfer lines; quantities of repeated untracked
+                products are summed into one move per product.
+            source_location_id: Explicit source location overriding the
+                picking type default.
+            destination_location_id: Explicit destination location
+                overriding the picking type default.
+            origin: Optional origin reference written on the picking.
+            note: Optional internal note written on the picking.
+
+        Returns:
+            The detailed newly created transfer.
+
+        Raises:
+            OperationError: When the transfer type, locations, products or
+                lot references are invalid, a tracked line is duplicated,
+                or the available quantity under the source location is
+                insufficient.
+            OdooNotFoundError: When the warehouse, a location, a product
+                or a lot does not exist.
+        """
+        if transfer_type not in {"incoming", "outgoing", "internal"}:
+            raise OperationError(
+                f"Invalid transfer_type '{transfer_type}'; expected "
+                "'incoming', 'outgoing' or 'internal'"
+            )
+        if not lines:
+            raise OperationError("At least one transfer line is required")
+
+        warehouse_rows = await self._client.call(
+            "stock.warehouse",
+            "read",
+            ids=[warehouse_id],
+            fields=[
+                "id",
+                "name",
+                "code",
+                "lot_stock_id",
+                "in_type_id",
+                "out_type_id",
+                "int_type_id",
+                "company_id",
+            ],
+        )
+        if not isinstance(warehouse_rows, list) or not warehouse_rows:
+            raise OdooNotFoundError(f"stock.warehouse {warehouse_id} not found")
+        warehouse_row = warehouse_rows[0]
+        if not isinstance(warehouse_row, dict):
+            raise OdooNotFoundError(f"stock.warehouse {warehouse_id} not found")
+        company_id = _ref_id(warehouse_row.get("company_id"))
+
+        picking_type_field = {
+            "incoming": "in_type_id",
+            "outgoing": "out_type_id",
+            "internal": "int_type_id",
+        }[transfer_type]
+        picking_type_id = _ref_id(warehouse_row.get(picking_type_field))
+        if picking_type_id is None:
+            raise OperationError(
+                f"Warehouse {warehouse_id} has no picking type for "
+                f"transfer type '{transfer_type}'"
+            )
+        picking_type_rows = await self._client.call(
+            "stock.picking.type",
+            "read",
+            ids=[picking_type_id],
+            fields=[
+                "id",
+                "name",
+                "code",
+                "default_location_src_id",
+                "default_location_dest_id",
+            ],
+        )
+        if not isinstance(picking_type_rows, list) or not picking_type_rows:
+            raise OdooNotFoundError(f"stock.picking.type {picking_type_id} not found")
+        picking_type_row = picking_type_rows[0]
+        if not isinstance(picking_type_row, dict):
+            raise OdooNotFoundError(f"stock.picking.type {picking_type_id} not found")
+
+        source_id = (
+            source_location_id
+            if source_location_id is not None
+            else _ref_id(picking_type_row.get("default_location_src_id"))
+        )
+        destination_id = (
+            destination_location_id
+            if destination_location_id is not None
+            else _ref_id(picking_type_row.get("default_location_dest_id"))
+        )
+        if source_id is None:
+            raise OperationError("Source location could not be resolved")
+        if destination_id is None:
+            raise OperationError("Destination location could not be resolved")
+        if source_id == destination_id:
+            raise OperationError("Source and destination locations must differ")
+
+        location_rows = await self._client.call(
+            "stock.location",
+            "read",
+            ids=sorted({source_id, destination_id}),
+            fields=["id", "name", "complete_name", "usage", "company_id"],
+        )
+        found_location_ids: set[int] = set()
+        if isinstance(location_rows, list):
+            for location_row in location_rows:
+                if isinstance(location_row, dict):
+                    found_location_ids.add(_row_id(location_row))
+        for required_location_id in sorted({source_id, destination_id}):
+            if required_location_id not in found_location_ids:
+                raise OdooNotFoundError(
+                    f"stock.location {required_location_id} not found"
+                )
+
+        product_ids = sorted({line.product_id for line in lines})
+        product_rows = await self._client.call(
+            "product.product",
+            "read",
+            ids=product_ids,
+            fields=[
+                "id",
+                "name",
+                "type",
+                "is_storable",
+                "tracking",
+                "active",
+                "uom_id",
+            ],
+        )
+        product_rows_by_id: dict[int, Mapping[str, Any]] = {}
+        if isinstance(product_rows, list):
+            for product_row in product_rows:
+                if isinstance(product_row, dict):
+                    product_rows_by_id[_row_id(product_row)] = product_row
+        products: dict[int, _TransferProductInfo] = {}
+        for product_id in product_ids:
+            product_row = product_rows_by_id.get(product_id)
+            if product_row is None:
+                raise OdooNotFoundError(f"product.product {product_id} not found")
+            for required_field in (
+                "id",
+                "name",
+                "type",
+                "is_storable",
+                "tracking",
+                "active",
+                "uom_id",
+            ):
+                if required_field not in product_row:
+                    raise OperationError(
+                        f"Product {product_id} is missing required field "
+                        f"'{required_field}'"
+                    )
+            product_name = str(product_row.get("name") or "")
+            if _bool_or_none(product_row.get("active")) is False:
+                raise OperationError(
+                    f"Product {product_id} ({product_name}) is archived"
+                )
+            if (
+                product_row.get("type") != "consu"
+                or _bool_or_none(product_row.get("is_storable")) is not True
+            ):
+                raise OperationError(
+                    f"Product {product_id} ({product_name}) is not storable"
+                )
+            products[product_id] = _TransferProductInfo(
+                product_id=product_id,
+                name=product_name,
+                tracking=_str_or_none(product_row.get("tracking")) or "none",
+                uom_id=_ref_id(product_row.get("uom_id")),
+            )
+
+        plans: list[_TransferLinePlan] = []
+        seen_tracked_keys: set[tuple[int, tuple[str, int | str]]] = set()
+        for line in lines:
+            product = products[line.product_id]
+            quantity = float(line.quantity)
+            if quantity <= 0:
+                raise OperationError("Quantity must be > 0")
+            tracking = product.tracking
+            resolved_lot_id: int | None = None
+            pending_lot_name: str | None = None
+            lot_display_name: str | None = None
+            if tracking == "none":
+                if line.lot_id is not None or line.lot_name is not None:
+                    raise OperationError(
+                        f"Product {product.product_id} ({product.name}) is "
+                        "untracked and does not accept lot_id or lot_name"
+                    )
+            elif tracking in {"lot", "serial"}:
+                if (line.lot_id is None) == (line.lot_name is None):
+                    raise OperationError(
+                        "Exactly one of lot_id or lot_name is required "
+                        "for tracked products"
+                    )
+                if tracking == "serial" and quantity != 1.0:
+                    raise OperationError("Serial quantity must be 1 per transfer line")
+                if line.lot_id is not None:
+                    lot_rows = await self._client.call(
+                        "stock.lot",
+                        "read",
+                        ids=[line.lot_id],
+                        fields=["id", "name", "product_id"],
+                    )
+                    if not isinstance(lot_rows, list) or not lot_rows:
+                        raise OdooNotFoundError(f"stock.lot {line.lot_id} not found")
+                    lot_row = lot_rows[0]
+                    if not isinstance(lot_row, dict):
+                        raise OdooNotFoundError(f"stock.lot {line.lot_id} not found")
+                    if _ref_id(lot_row.get("product_id")) != line.product_id:
+                        raise OperationError(
+                            f"Lot {line.lot_id} does not belong to product "
+                            f"{line.product_id}"
+                        )
+                    resolved_lot_id = _row_id(lot_row) or line.lot_id
+                    lot_display_name = str(lot_row.get("name") or "")
+                elif line.lot_name is not None:
+                    stripped_name = line.lot_name.strip()
+                    if not stripped_name:
+                        raise OperationError("lot_name must not be empty")
+                    lot_rows = await self._client.call(
+                        "stock.lot",
+                        "search_read",
+                        domain=[
+                            ("name", "=", stripped_name),
+                            ("product_id", "=", line.product_id),
+                        ],
+                        fields=["id", "name", "product_id"],
+                        limit=1,
+                    )
+                    existing_lot_id: int | None = None
+                    existing_lot_name = stripped_name
+                    if isinstance(lot_rows, list) and lot_rows:
+                        existing_lot_row = lot_rows[0]
+                        if isinstance(existing_lot_row, dict):
+                            existing_lot_id = _row_id(existing_lot_row) or None
+                            existing_lot_name = str(
+                                existing_lot_row.get("name") or stripped_name
+                            )
+                    if existing_lot_id is not None:
+                        resolved_lot_id = existing_lot_id
+                        lot_display_name = existing_lot_name
+                    elif transfer_type == "incoming":
+                        pending_lot_name = stripped_name
+                        lot_display_name = stripped_name
+                    else:
+                        raise OperationError(
+                            f"Lot '{stripped_name}' not found for product "
+                            f"{line.product_id} ({product.name})"
+                        )
+            else:
+                raise OperationError(
+                    f"Unsupported tracking '{tracking}' for product "
+                    f"{product.product_id}"
+                )
+            if tracking in {"lot", "serial"}:
+                lot_key: tuple[str, int | str] = (
+                    ("id", resolved_lot_id)
+                    if resolved_lot_id is not None
+                    else ("name", pending_lot_name or "")
+                )
+                duplicate_key = (line.product_id, lot_key)
+                if duplicate_key in seen_tracked_keys:
+                    raise OperationError(
+                        f"Duplicate line for product {line.product_id} "
+                        f"with lot {lot_display_name or lot_key[1]}"
+                    )
+                seen_tracked_keys.add(duplicate_key)
+            plans.append(
+                _TransferLinePlan(
+                    product_id=product.product_id,
+                    product_name=product.name,
+                    tracking=tracking,
+                    uom_id=product.uom_id,
+                    quantity=quantity,
+                    lot_id=resolved_lot_id,
+                    lot_name=pending_lot_name,
+                    lot_display_name=lot_display_name,
+                )
+            )
+
+        tracked_plans = [plan for plan in plans if plan.tracking in {"lot", "serial"}]
+        allocation_specs: list[tuple[_TransferLinePlan, int, float]] = []
+        if transfer_type in {"outgoing", "internal"}:
+            required_by_pair: dict[tuple[int, int], float] = {}
+            first_plan_by_pair: dict[tuple[int, int], _TransferLinePlan] = {}
+            for plan in tracked_plans:
+                if plan.lot_id is None:
+                    raise OperationError(
+                        f"Product {plan.product_id} ({plan.product_name}) "
+                        "line is missing its lot"
+                    )
+                pair = (plan.product_id, plan.lot_id)
+                required_by_pair[pair] = required_by_pair.get(pair, 0.0) + plan.quantity
+                first_plan_by_pair.setdefault(pair, plan)
+            buckets_by_pair: dict[tuple[int, int], list[_AvailableBucket]] = {}
+            for pair, required_quantity in required_by_pair.items():
+                quant_product_id, quant_lot_id = pair
+                quant_rows = await self._client.call(
+                    "stock.quant",
+                    "search_read",
+                    domain=[
+                        ("product_id", "=", quant_product_id),
+                        ("lot_id", "=", quant_lot_id),
+                        ("location_id", "child_of", source_id),
+                    ],
+                    fields=["location_id", "quantity", "reserved_quantity"],
+                )
+                available_by_location: dict[int, float] = {}
+                if isinstance(quant_rows, list):
+                    for quant_row in quant_rows:
+                        if not isinstance(quant_row, dict):
+                            continue
+                        quant_location_id = _ref_id(quant_row.get("location_id"))
+                        if quant_location_id is None:
+                            continue
+                        available = _float_or_zero(
+                            quant_row.get("quantity")
+                        ) - _float_or_zero(quant_row.get("reserved_quantity"))
+                        available_by_location[quant_location_id] = (
+                            available_by_location.get(quant_location_id, 0.0)
+                            + available
+                        )
+                buckets = [
+                    _AvailableBucket(
+                        location_id=bucket_location_id,
+                        quantity=bucket_quantity,
+                    )
+                    for bucket_location_id, bucket_quantity in sorted(
+                        available_by_location.items()
+                    )
+                    if bucket_quantity > 0
+                ]
+                total_available = sum(bucket.quantity for bucket in buckets)
+                if total_available < required_quantity:
+                    pair_plan = first_plan_by_pair[pair]
+                    lot_label = pair_plan.lot_display_name or str(quant_lot_id)
+                    raise OperationError(
+                        f"Insufficient available quantity for product "
+                        f"{quant_product_id} ({pair_plan.product_name}), "
+                        f"lot {quant_lot_id} ({lot_label}): required "
+                        f"{required_quantity:g}, available "
+                        f"{total_available:g}"
+                    )
+                buckets_by_pair[pair] = buckets
+            for plan in tracked_plans:
+                plan_lot_id = plan.lot_id
+                if plan_lot_id is None:
+                    raise OperationError(
+                        f"Product {plan.product_id} ({plan.product_name}) "
+                        "line is missing its lot"
+                    )
+                remaining = plan.quantity
+                for bucket in buckets_by_pair[(plan.product_id, plan_lot_id)]:
+                    if remaining <= 0:
+                        break
+                    if bucket.quantity <= 0:
+                        continue
+                    taken = min(bucket.quantity, remaining)
+                    allocation_specs.append((plan, bucket.location_id, float(taken)))
+                    bucket.quantity -= taken
+                    remaining -= taken
+        else:
+            for plan in tracked_plans:
+                allocation_specs.append((plan, source_id, plan.quantity))
+
+        totals_by_product: dict[int, float] = {}
+        product_order: list[int] = []
+        for plan in plans:
+            if plan.product_id not in totals_by_product:
+                product_order.append(plan.product_id)
+            totals_by_product[plan.product_id] = (
+                totals_by_product.get(plan.product_id, 0.0) + plan.quantity
+            )
+        move_vals = [
+            (
+                0,
+                0,
+                {
+                    "product_id": ordered_product_id,
+                    "product_uom_qty": float(totals_by_product[ordered_product_id]),
+                    "location_id": source_id,
+                    "location_dest_id": destination_id,
+                },
+            )
+            for ordered_product_id in product_order
+        ]
+        picking_vals: dict[str, Any] = {
+            "picking_type_id": picking_type_id,
+            "location_id": source_id,
+            "location_dest_id": destination_id,
+            "origin": origin or False,
+            "note": note or False,
+            "move_ids": move_vals,
+        }
+        create_result = await self._client.call(
+            "stock.picking",
+            "create",
+            vals_list=[picking_vals],
+        )
+        picking_id = _first_id(create_result)
+        await self._client.call(
+            "stock.picking",
+            "action_confirm",
+            ids=[picking_id],
+        )
+        state_rows = await self._client.call(
+            "stock.picking",
+            "read",
+            ids=[picking_id],
+            fields=["state"],
+        )
+        state: str | None = None
+        if (
+            isinstance(state_rows, list)
+            and state_rows
+            and isinstance(state_rows[0], dict)
+        ):
+            state = _str_or_none(state_rows[0].get("state"))
+        if state == "confirmed":
+            await self._client.call(
+                "stock.picking",
+                "action_assign",
+                ids=[picking_id],
+            )
+
+        if tracked_plans:
+            tracked_product_ids = list(
+                dict.fromkeys(
+                    plan.product_id
+                    for plan in plans
+                    if plan.tracking in {"lot", "serial"}
+                )
+            )
+            move_rows = await self._client.call(
+                "stock.move",
+                "search_read",
+                domain=[
+                    ("picking_id", "=", picking_id),
+                    ("product_id", "in", tracked_product_ids),
+                ],
+                fields=["id", "product_id"],
+                order="id",
+            )
+            move_id_by_product: dict[int, int] = {}
+            if isinstance(move_rows, list):
+                for move_row in move_rows:
+                    if not isinstance(move_row, dict):
+                        continue
+                    move_product_id = _ref_id(move_row.get("product_id"))
+                    move_id = _row_id(move_row)
+                    if move_product_id is not None and move_id:
+                        move_id_by_product[move_product_id] = move_id
+            move_ids: list[int] = []
+            for tracked_product_id in tracked_product_ids:
+                resolved_move_id = move_id_by_product.get(tracked_product_id)
+                if resolved_move_id is None:
+                    raise OperationError(
+                        f"No move found for product {tracked_product_id} "
+                        f"on picking {picking_id}"
+                    )
+                move_ids.append(resolved_move_id)
+
+            auto_line_rows = await self._client.call(
+                "stock.move.line",
+                "search_read",
+                domain=[("move_id", "in", move_ids)],
+                fields=["id"],
+            )
+            auto_line_ids: list[int] = []
+            if isinstance(auto_line_rows, list):
+                for auto_line_row in auto_line_rows:
+                    if isinstance(auto_line_row, dict):
+                        auto_line_id = _row_id(auto_line_row)
+                        if auto_line_id:
+                            auto_line_ids.append(auto_line_id)
+            if auto_line_ids:
+                await self._client.call(
+                    "stock.move.line",
+                    "unlink",
+                    ids=auto_line_ids,
+                )
+
+            move_line_vals_list: list[dict[str, Any]] = []
+            for plan, allocated_location_id, allocated_quantity in allocation_specs:
+                if plan.uom_id is None:
+                    raise OperationError(
+                        f"Product {plan.product_id} is missing its unit of measure"
+                    )
+                line_vals: dict[str, Any] = {
+                    "move_id": move_id_by_product[plan.product_id],
+                    "picking_id": picking_id,
+                    "product_id": plan.product_id,
+                    "product_uom_id": plan.uom_id,
+                    "quantity": float(allocated_quantity),
+                }
+                if plan.lot_name is not None:
+                    line_vals["lot_name"] = plan.lot_name
+                elif plan.lot_id is not None:
+                    line_vals["lot_id"] = plan.lot_id
+                else:
+                    raise OperationError(
+                        f"Product {plan.product_id} ({plan.product_name}) "
+                        "line is missing its lot"
+                    )
+                line_vals["location_id"] = allocated_location_id
+                line_vals["location_dest_id"] = destination_id
+                if company_id is not None:
+                    line_vals["company_id"] = company_id
+                move_line_vals_list.append(line_vals)
+            if move_line_vals_list:
+                await self._client.call(
+                    "stock.move.line",
+                    "create",
+                    vals_list=move_line_vals_list,
+                )
+
+        return await self.get_transfer(picking_id)
 
     async def search_lots(
         self,

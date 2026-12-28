@@ -126,6 +126,37 @@ _MOVE_LINE_CORE_FIELDS = [
     "location_dest_id",
 ]
 
+_MANAGED_EXTRA_FIELDS = frozenset(
+    {
+        "id",
+        "type",
+        "is_storable",
+        "tracking",
+        "uom_id",
+        "active",
+        "state",
+        "company_id",
+        "name",
+        "default_code",
+        "list_price",
+        "description",
+    }
+)
+
+_ALLOWED_EXTRA_VALUE_TYPES = frozenset(
+    {
+        "char",
+        "text",
+        "integer",
+        "float",
+        "boolean",
+        "date",
+        "datetime",
+        "selection",
+        "many2one",
+    }
+)
+
 
 def _ref(value: Any) -> RecordRef | None:
     """Convert an Odoo many2one value to a :class:`RecordRef`.
@@ -676,6 +707,270 @@ class InventoryService:
             description=_str_or_none(row.get("description")),
             barcode=_str_or_none(row.get("barcode")),
             active=_bool_or_none(row.get("active")),
+        )
+
+    async def _validate_extra_values(
+        self,
+        model: str,
+        extra_values: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Validate and normalize extra values against model metadata.
+
+        Args:
+            model: Odoo model name the fields belong to.
+            extra_values: Extra field values to validate, or ``None``.
+
+        Returns:
+            Validated values ready to pass to Odoo, with ``None`` many2one
+            values normalized to ``False``.
+
+        Raises:
+            OperationError: When a field is unknown, managed, readonly,
+                unstored, of an unsupported type, or has an invalid value.
+        """
+        if not extra_values:
+            return {}
+        metadata = await self._fields_get(model)
+        validated: dict[str, Any] = {}
+        for field, value in extra_values.items():
+            if field not in metadata:
+                raise OperationError(f"Unknown field '{field}' on model '{model}'")
+            if field in _MANAGED_EXTRA_FIELDS:
+                raise OperationError(
+                    f"Field '{field}' is managed and cannot be set via extra_values"
+                )
+            meta = metadata[field]
+            if meta.get("readonly") is True or meta.get("store") is not True:
+                raise OperationError(
+                    f"Field '{field}' on model '{model}' is readonly or not stored"
+                )
+            field_type = meta.get("type")
+            if field_type not in _ALLOWED_EXTRA_VALUE_TYPES:
+                raise OperationError(
+                    f"Field '{field}' on model '{model}' has unsupported type "
+                    f"'{field_type}' for extra_values"
+                )
+            if field_type == "many2one":
+                if value is None:
+                    validated[field] = False
+                    continue
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise OperationError(
+                        f"Field '{field}' on model '{model}' expects an integer "
+                        "id or None"
+                    )
+                validated[field] = value
+                continue
+            if field_type == "selection":
+                allowed_keys: list[Any] = []
+                raw_selection = meta.get("selection")
+                if isinstance(raw_selection, list):
+                    for item in raw_selection:
+                        if isinstance(item, (list, tuple)) and item:
+                            allowed_keys.append(item[0])
+                if value not in allowed_keys:
+                    raise OperationError(
+                        f"Field '{field}' on model '{model}' has invalid "
+                        f"selection value '{value}'"
+                    )
+                validated[field] = value
+                continue
+            validated[field] = value
+        return validated
+
+    async def _resolve_default_uom_id(self) -> int:
+        """Resolve the default unit of measure id from ``ir.model.data``.
+
+        Returns:
+            The ``res_id`` of the ``uom.product_uom_unit`` external id.
+
+        Raises:
+            OperationError: When the default unit cannot be found.
+        """
+        rows_result = await self._client.call(
+            "ir.model.data",
+            "search_read",
+            domain=[
+                ("module", "=", "uom"),
+                ("name", "=", "product_uom_unit"),
+                ("model", "=", "uom.uom"),
+            ],
+            fields=["res_id"],
+            limit=1,
+        )
+        if isinstance(rows_result, list) and rows_result:
+            first_row = rows_result[0]
+            if isinstance(first_row, dict):
+                res_id = first_row.get("res_id")
+                if isinstance(res_id, int) and not isinstance(res_id, bool):
+                    return res_id
+        raise OperationError("Default unit of measure 'uom.product_uom_unit' not found")
+
+    async def create_product(
+        self,
+        *,
+        name: str,
+        sku: str | None = None,
+        product_type: str = "consu",
+        is_storable: bool = True,
+        tracking: str = "none",
+        list_price: float = 0.0,
+        uom_id: int | None = None,
+        extra_values: Mapping[str, Any] | None = None,
+    ) -> ProductDetail:
+        """Create a product template and return its first variant.
+
+        Args:
+            name: Product name.
+            sku: Optional internal reference written as ``default_code``.
+            product_type: ``"consu"`` or ``"service"``.
+            is_storable: Whether the product is storable.
+            tracking: ``"none"``, ``"lot"`` or ``"serial"``.
+            list_price: Sales price.
+            uom_id: Optional unit of measure id; the default unit is
+                resolved when omitted.
+            extra_values: Optional extra field values for the variant.
+
+        Returns:
+            The detailed newly created product variant.
+
+        Raises:
+            OperationError: When the type or tracking combination is
+                invalid, the default unit is missing, extra values are
+                invalid, or the created template has no variant.
+        """
+        if product_type not in {"consu", "service"}:
+            raise OperationError(
+                f"Invalid product_type '{product_type}'; expected 'consu' or 'service'"
+            )
+        if tracking not in {"none", "lot", "serial"}:
+            raise OperationError(
+                f"Invalid tracking '{tracking}'; expected 'none', 'lot' or 'serial'"
+            )
+        if product_type == "service":
+            if tracking != "none":
+                raise OperationError("Service products cannot use tracking")
+            is_storable = False
+        if tracking != "none" and not is_storable:
+            raise OperationError("Tracking requires a storable product")
+        resolved_uom_id = (
+            uom_id if uom_id is not None else await self._resolve_default_uom_id()
+        )
+        extras = await self._validate_extra_values("product.product", extra_values)
+        template_vals: dict[str, Any] = {
+            "name": name,
+            "type": product_type,
+            "is_storable": is_storable,
+            "tracking": tracking,
+            "uom_id": resolved_uom_id,
+            "list_price": list_price,
+        }
+        if sku is not None:
+            template_vals["default_code"] = sku
+        create_result = await self._client.call(
+            "product.template",
+            "create",
+            vals_list=[template_vals],
+        )
+        template_id = _first_id(create_result)
+        rows_result = await self._client.call(
+            "product.template",
+            "read",
+            ids=[template_id],
+            fields=["product_variant_id"],
+        )
+        variant_id: int | None = None
+        if isinstance(rows_result, list) and rows_result:
+            template_row = rows_result[0]
+            if isinstance(template_row, dict):
+                variant_id = _ref_id(template_row.get("product_variant_id"))
+        if variant_id is None:
+            raise OperationError("Created product template has no product variant")
+        if extras:
+            await self._client.call(
+                "product.product",
+                "write",
+                ids=[variant_id],
+                vals=extras,
+            )
+        return await self.get_product(
+            variant_id,
+            extra_fields=list(extras) if extras else None,
+        )
+
+    async def update_product(
+        self,
+        *,
+        product_id: int,
+        name: str | None = None,
+        sku: str | None = None,
+        list_price: float | None = None,
+        description: str | None = None,
+        extra_values: Mapping[str, Any] | None = None,
+    ) -> ProductDetail:
+        """Update a product template and/or variant fields.
+
+        Args:
+            product_id: ``product.product`` variant id.
+            name: Optional new product name.
+            sku: Optional new internal reference.
+            list_price: Optional new sales price.
+            description: Optional new description.
+            extra_values: Optional extra field values for the variant.
+
+        Returns:
+            The detailed updated product variant.
+
+        Raises:
+            OperationError: When extra values are invalid or the variant
+                has no template.
+            OdooNotFoundError: When the product does not exist.
+        """
+        rows_result = await self._client.call(
+            "product.product",
+            "read",
+            ids=[product_id],
+            fields=["id", "product_tmpl_id"],
+        )
+        if not isinstance(rows_result, list) or not rows_result:
+            raise OdooNotFoundError(f"product.product {product_id} not found")
+        row = rows_result[0]
+        if not isinstance(row, dict):
+            raise OdooNotFoundError(f"product.product {product_id} not found")
+        template_id = _ref_id(row.get("product_tmpl_id"))
+        if template_id is None:
+            raise OperationError(
+                f"product.product {product_id} is missing its product.template"
+            )
+        extras = await self._validate_extra_values("product.product", extra_values)
+        template_vals: dict[str, Any] = {}
+        if name is not None:
+            template_vals["name"] = name
+        if list_price is not None:
+            template_vals["list_price"] = list_price
+        if description is not None:
+            template_vals["description"] = description
+        variant_vals: dict[str, Any] = {}
+        if sku is not None:
+            variant_vals["default_code"] = sku
+        variant_vals.update(extras)
+        if template_vals:
+            await self._client.call(
+                "product.template",
+                "write",
+                ids=[template_id],
+                vals=template_vals,
+            )
+        if variant_vals:
+            await self._client.call(
+                "product.product",
+                "write",
+                ids=[product_id],
+                vals=variant_vals,
+            )
+        return await self.get_product(
+            product_id,
+            extra_fields=list(extras) if extras else None,
         )
 
     async def search_lots(

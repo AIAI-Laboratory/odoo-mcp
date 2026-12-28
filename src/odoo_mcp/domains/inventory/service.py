@@ -7,11 +7,18 @@ from odoo_mcp.core.client import OdooClient
 from odoo_mcp.core.errors import OdooNotFoundError, OperationError
 from odoo_mcp.core.schemas import Page, RecordRef
 from odoo_mcp.domains.inventory.models import (
+    Location,
     LotSummary,
     ModelDescription,
     ModelField,
+    Move,
+    MoveLine,
     ProductDetail,
     ProductSummary,
+    StockLevel,
+    TransferDetail,
+    TransferSummary,
+    Warehouse,
 )
 
 ALLOWED_MODELS = frozenset(
@@ -61,6 +68,63 @@ _PRODUCT_DETAIL_FIELDS = [
 ]
 
 _LOT_CORE_FIELDS = ["id", "name", "product_id", "product_qty", "ref"]
+
+_QUANT_CORE_FIELDS = [
+    "id",
+    "product_id",
+    "location_id",
+    "lot_id",
+    "quantity",
+    "reserved_quantity",
+]
+
+_WAREHOUSE_FIELDS = ["id", "name", "code", "lot_stock_id"]
+
+_LOCATION_CORE_FIELDS = [
+    "id",
+    "name",
+    "complete_name",
+    "usage",
+    "location_id",
+    "warehouse_id",
+]
+
+_PICKING_CORE_FIELDS = [
+    "id",
+    "name",
+    "state",
+    "origin",
+    "partner_id",
+    "picking_type_id",
+    "location_id",
+    "location_dest_id",
+    "scheduled_date",
+    "date_done",
+]
+
+_PICKING_DETAIL_FIELDS = [*_PICKING_CORE_FIELDS, "note"]
+
+_MOVE_CORE_FIELDS = [
+    "id",
+    "product_id",
+    "product_uom_qty",
+    "quantity",
+    "state",
+    "picked",
+    "location_id",
+    "location_dest_id",
+]
+
+_MOVE_LINE_CORE_FIELDS = [
+    "id",
+    "product_id",
+    "lot_id",
+    "lot_name",
+    "quantity",
+    "picked",
+    "location_id",
+    "location_dest_id",
+]
 
 
 def _ref(value: Any) -> RecordRef | None:
@@ -160,6 +224,46 @@ def _bool_or_none(value: Any) -> bool | None:
     return None
 
 
+def _row_id(row: Mapping[str, Any]) -> int:
+    """Extract the integer ``id`` from a raw Odoo row.
+
+    Args:
+        row: Raw Odoo row mapping.
+
+    Returns:
+        The integer id, or ``0`` when missing or non-integer.
+    """
+    row_id = row.get("id")
+    if isinstance(row_id, int) and not isinstance(row_id, bool):
+        return row_id
+    return 0
+
+
+def _float_or_zero(value: Any) -> float:
+    """Return ``value`` as a float, defaulting missing values to ``0.0``.
+
+    Args:
+        value: Raw Odoo value.
+
+    Returns:
+        The float value, or ``0.0`` for missing or non-numeric values.
+    """
+    result = _float_or_none(value)
+    return result if result is not None else 0.0
+
+
+def _bool_or_false(value: Any) -> bool:
+    """Return ``value`` as a bool, defaulting missing values to ``False``.
+
+    Args:
+        value: Raw Odoo value.
+
+    Returns:
+        The bool value, or ``False`` for missing or non-bool values.
+    """
+    return _bool_or_none(value) is True
+
+
 def _extra_dict(
     metadata: Mapping[str, Mapping[str, Any]],
     extra_fields: Sequence[str],
@@ -216,6 +320,79 @@ def _product_kwargs(
         "uom": _ref(row.get("uom_id")),
         "extra": _extra_dict(metadata, extra_fields, row),
     }
+
+
+def _transfer_kwargs(
+    metadata: Mapping[str, Mapping[str, Any]],
+    extra_fields: Sequence[str],
+    row: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build constructor kwargs for transfer models from a raw row.
+
+    Args:
+        metadata: Field metadata keyed by field name.
+        extra_fields: Requested extra field names.
+        row: Raw Odoo row mapping.
+
+    Returns:
+        Keyword arguments shared by ``TransferSummary`` and
+        ``TransferDetail``.
+    """
+    return {
+        "id": _row_id(row),
+        "name": str(row.get("name") or ""),
+        "state": _str_or_none(row.get("state")),
+        "origin": _str_or_none(row.get("origin")),
+        "partner": _ref(row.get("partner_id")),
+        "picking_type": _ref(row.get("picking_type_id")),
+        "source_location": _ref(row.get("location_id")),
+        "destination_location": _ref(row.get("location_dest_id")),
+        "scheduled_date": _str_or_none(row.get("scheduled_date")),
+        "date_done": _str_or_none(row.get("date_done")),
+        "extra": _extra_dict(metadata, extra_fields, row),
+    }
+
+
+def _move_from_row(row: Mapping[str, Any]) -> Move:
+    """Build a move model from a raw ``stock.move`` row.
+
+    Args:
+        row: Raw Odoo row mapping.
+
+    Returns:
+        The mapped move model with ``0.0``/``False`` defaults.
+    """
+    return Move(
+        id=_row_id(row),
+        product=_ref(row.get("product_id")),
+        product_uom_qty=_float_or_zero(row.get("product_uom_qty")),
+        quantity=_float_or_zero(row.get("quantity")),
+        state=_str_or_none(row.get("state")),
+        picked=_bool_or_false(row.get("picked")),
+        location=_ref(row.get("location_id")),
+        location_dest=_ref(row.get("location_dest_id")),
+    )
+
+
+def _move_line_from_row(row: Mapping[str, Any]) -> MoveLine:
+    """Build a move line model from a raw ``stock.move.line`` row.
+
+    Args:
+        row: Raw Odoo row mapping.
+
+    Returns:
+        The mapped move line model with ``0.0``/``False`` defaults.
+    """
+    return MoveLine(
+        id=_row_id(row),
+        product=_ref(row.get("product_id")),
+        lot=_ref(row.get("lot_id")),
+        lot_name=_str_or_none(row.get("lot_name")),
+        quantity=_float_or_zero(row.get("quantity")),
+        picked=_bool_or_false(row.get("picked")),
+        location=_ref(row.get("location_id")),
+        location_dest=_ref(row.get("location_dest_id")),
+    )
 
 
 class InventoryService:
@@ -581,4 +758,407 @@ class InventoryService:
             total=total,
             limit=limit,
             offset=offset,
+        )
+
+    async def get_stock_levels(
+        self,
+        *,
+        product_id: int | None = None,
+        warehouse_id: int | None = None,
+        location_id: int | None = None,
+        lot_id: int | None = None,
+        include_zero: bool = False,
+        limit: int = 20,
+        offset: int = 0,
+        extra_fields: list[str] | None = None,
+    ) -> Page[StockLevel]:
+        """Fetch aggregated stock levels grouped by product, location and lot.
+
+        Args:
+            product_id: Optional ``product.product`` variant id filter.
+            warehouse_id: Optional ``stock.warehouse`` id filter.
+            location_id: Optional ``stock.location`` id filter.
+            lot_id: Optional ``stock.lot`` id filter.
+            include_zero: When true, groups with zero quantity are included.
+            limit: Maximum number of groups to return.
+            offset: Number of groups to skip.
+            extra_fields: Optional additional fields to validate and return.
+
+        Returns:
+            A page of aggregated stock levels with the group total.
+
+        Raises:
+            OperationError: When an extra field does not exist.
+            OdooNotFoundError: When the warehouse does not exist.
+        """
+        validated_extra = await self._validate_extra_fields("stock.quant", extra_fields)
+        fields = await self._present_fields(
+            "stock.quant", _QUANT_CORE_FIELDS, validated_extra
+        )
+        metadata = await self._fields_get("stock.quant")
+
+        domain: list[Any] = []
+        if product_id is not None:
+            domain.append(("product_id", "=", product_id))
+        if lot_id is not None:
+            domain.append(("lot_id", "=", lot_id))
+        if location_id is not None:
+            domain.append(("location_id", "child_of", location_id))
+        if warehouse_id is not None:
+            warehouse_rows = await self._client.call(
+                "stock.warehouse",
+                "read",
+                ids=[warehouse_id],
+                fields=["id", "lot_stock_id"],
+            )
+            if not isinstance(warehouse_rows, list) or not warehouse_rows:
+                raise OdooNotFoundError(f"stock.warehouse {warehouse_id} not found")
+            warehouse_row = warehouse_rows[0]
+            if not isinstance(warehouse_row, dict):
+                raise OdooNotFoundError(f"stock.warehouse {warehouse_id} not found")
+            stock_location_id = _ref_id(warehouse_row.get("lot_stock_id"))
+            if stock_location_id is None:
+                raise OdooNotFoundError(f"stock.warehouse {warehouse_id} not found")
+            domain.append(("location_id", "child_of", stock_location_id))
+        if location_id is None:
+            domain.append(("location_id.usage", "=", "internal"))
+
+        rows_result = await self._client.call(
+            "stock.quant",
+            "search_read",
+            domain=domain,
+            fields=fields,
+            order="id",
+        )
+
+        groups: dict[tuple[int, int, int], dict[str, Any]] = {}
+        if isinstance(rows_result, list):
+            for row in rows_result:
+                if not isinstance(row, dict):
+                    continue
+                product_ref = _ref(row.get("product_id"))
+                location_ref = _ref(row.get("location_id"))
+                lot_ref = _ref(row.get("lot_id"))
+                product_key = (
+                    product_ref.id
+                    if product_ref is not None
+                    else (_ref_id(row.get("product_id")) or 0)
+                )
+                location_key = (
+                    location_ref.id
+                    if location_ref is not None
+                    else (_ref_id(row.get("location_id")) or 0)
+                )
+                lot_key = _ref_id(row.get("lot_id")) or 0
+                key = (product_key, location_key, lot_key)
+                quantity = _float_or_zero(row.get("quantity"))
+                reserved_quantity = _float_or_zero(row.get("reserved_quantity"))
+                existing = groups.get(key)
+                if existing is None:
+                    groups[key] = {
+                        "product": product_ref,
+                        "location": location_ref,
+                        "lot": lot_ref,
+                        "quantity": quantity,
+                        "reserved_quantity": reserved_quantity,
+                        "first_row": row,
+                    }
+                else:
+                    existing["quantity"] = float(existing["quantity"]) + quantity
+                    existing["reserved_quantity"] = (
+                        float(existing["reserved_quantity"]) + reserved_quantity
+                    )
+
+        levels: list[StockLevel] = []
+        for (product_key, location_key, _lot_key), group in groups.items():
+            quantity = float(group["quantity"])
+            reserved_quantity = float(group["reserved_quantity"])
+            if not include_zero and quantity == 0 and reserved_quantity == 0:
+                continue
+            product = group["product"]
+            if product is None:
+                product = RecordRef(id=product_key, name="")
+            location = group["location"]
+            if location is None:
+                location = RecordRef(id=location_key, name="")
+            levels.append(
+                StockLevel(
+                    product=product,
+                    location=location,
+                    lot=group["lot"],
+                    quantity=quantity,
+                    reserved_quantity=reserved_quantity,
+                    available_quantity=quantity - reserved_quantity,
+                    extra=_extra_dict(metadata, validated_extra, group["first_row"]),
+                )
+            )
+        levels.sort(
+            key=lambda item: (
+                item.product.id,
+                item.location.id,
+                item.lot.id if item.lot else 0,
+            )
+        )
+        total = len(levels)
+        paged_items = levels[offset : offset + limit]
+        return Page[StockLevel](
+            items=paged_items,
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def list_warehouses(self) -> list[Warehouse]:
+        """List all warehouses.
+
+        Returns:
+            Warehouse summaries ordered by id.
+        """
+        rows_result = await self._client.call(
+            "stock.warehouse",
+            "search_read",
+            fields=list(_WAREHOUSE_FIELDS),
+            order="id",
+        )
+        warehouses: list[Warehouse] = []
+        if isinstance(rows_result, list):
+            for row in rows_result:
+                if isinstance(row, dict):
+                    warehouses.append(
+                        Warehouse(
+                            id=_row_id(row),
+                            name=str(row.get("name") or ""),
+                            code=_str_or_none(row.get("code")),
+                            stock_location=_ref(row.get("lot_stock_id")),
+                        )
+                    )
+        return warehouses
+
+    async def search_locations(
+        self,
+        *,
+        warehouse_id: int | None = None,
+        usage: str | None = None,
+        query: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        extra_fields: list[str] | None = None,
+    ) -> Page[Location]:
+        """Search locations with optional filters and pagination.
+
+        Args:
+            warehouse_id: Optional ``stock.warehouse`` id filter.
+            usage: Optional location usage filter.
+            query: Optional substring matched against name and complete name.
+            limit: Maximum number of results.
+            offset: Number of results to skip.
+            extra_fields: Optional additional fields to validate and return.
+
+        Returns:
+            A page of location summaries with the total count.
+
+        Raises:
+            OperationError: When an extra field does not exist.
+        """
+        validated_extra = await self._validate_extra_fields(
+            "stock.location", extra_fields
+        )
+        fields = await self._present_fields(
+            "stock.location", _LOCATION_CORE_FIELDS, validated_extra
+        )
+        metadata = await self._fields_get("stock.location")
+
+        domain: list[Any] = []
+        if warehouse_id is not None:
+            domain.append(("warehouse_id", "=", warehouse_id))
+        if usage:
+            domain.append(("usage", "=", usage))
+        if query:
+            domain.extend(
+                [
+                    "|",
+                    ("name", "ilike", query),
+                    ("complete_name", "ilike", query),
+                ]
+            )
+
+        total_result = await self._client.call(
+            "stock.location",
+            "search_count",
+            domain=domain,
+        )
+        total = (
+            total_result
+            if isinstance(total_result, int) and not isinstance(total_result, bool)
+            else 0
+        )
+        rows_result = await self._client.call(
+            "stock.location",
+            "search_read",
+            domain=domain,
+            fields=fields,
+            limit=limit,
+            offset=offset,
+            order="complete_name, id",
+        )
+        items: list[Location] = []
+        if isinstance(rows_result, list):
+            for row in rows_result:
+                if isinstance(row, dict):
+                    items.append(
+                        Location(
+                            id=_row_id(row),
+                            name=str(row.get("name") or ""),
+                            complete_name=_str_or_none(row.get("complete_name")),
+                            usage=_str_or_none(row.get("usage")),
+                            location=_ref(row.get("location_id")),
+                            warehouse=_ref(row.get("warehouse_id")),
+                            extra=_extra_dict(metadata, validated_extra, row),
+                        )
+                    )
+        return Page[Location](
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def search_transfers(
+        self,
+        *,
+        state: str | None = None,
+        query: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        extra_fields: list[str] | None = None,
+    ) -> Page[TransferSummary]:
+        """Search transfers with optional filters and pagination.
+
+        Args:
+            state: Optional picking state filter.
+            query: Optional substring matched against name and origin.
+            limit: Maximum number of results.
+            offset: Number of results to skip.
+            extra_fields: Optional additional fields to validate and return.
+
+        Returns:
+            A page of transfer summaries with the total count.
+
+        Raises:
+            OperationError: When an extra field does not exist.
+        """
+        validated_extra = await self._validate_extra_fields(
+            "stock.picking", extra_fields
+        )
+        fields = await self._present_fields(
+            "stock.picking", _PICKING_CORE_FIELDS, validated_extra
+        )
+        metadata = await self._fields_get("stock.picking")
+
+        domain: list[Any] = []
+        if state:
+            domain.append(("state", "=", state))
+        if query:
+            domain.extend(["|", ("name", "ilike", query), ("origin", "ilike", query)])
+
+        total_result = await self._client.call(
+            "stock.picking",
+            "search_count",
+            domain=domain,
+        )
+        total = (
+            total_result
+            if isinstance(total_result, int) and not isinstance(total_result, bool)
+            else 0
+        )
+        rows_result = await self._client.call(
+            "stock.picking",
+            "search_read",
+            domain=domain,
+            fields=fields,
+            limit=limit,
+            offset=offset,
+            order="id desc",
+        )
+        items: list[TransferSummary] = []
+        if isinstance(rows_result, list):
+            for row in rows_result:
+                if isinstance(row, dict):
+                    items.append(
+                        TransferSummary(
+                            **_transfer_kwargs(metadata, validated_extra, row),
+                        )
+                    )
+        return Page[TransferSummary](
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def get_transfer(self, picking_id: int) -> TransferDetail:
+        """Fetch one transfer with its moves and move lines.
+
+        Args:
+            picking_id: ``stock.picking`` id.
+
+        Returns:
+            The detailed transfer record with nested moves and move lines.
+
+        Raises:
+            OdooNotFoundError: When the transfer does not exist.
+        """
+        picking_fields = await self._present_fields(
+            "stock.picking", _PICKING_DETAIL_FIELDS, []
+        )
+        move_fields = await self._present_fields("stock.move", _MOVE_CORE_FIELDS, [])
+        move_line_fields = await self._present_fields(
+            "stock.move.line", _MOVE_LINE_CORE_FIELDS, []
+        )
+        picking_metadata = await self._fields_get("stock.picking")
+
+        rows_result = await self._client.call(
+            "stock.picking",
+            "read",
+            ids=[picking_id],
+            fields=picking_fields,
+        )
+        if not isinstance(rows_result, list) or not rows_result:
+            raise OdooNotFoundError(f"stock.picking {picking_id} not found")
+        row = rows_result[0]
+        if not isinstance(row, dict):
+            raise OdooNotFoundError(f"stock.picking {picking_id} not found")
+
+        moves_result = await self._client.call(
+            "stock.move",
+            "search_read",
+            domain=[("picking_id", "=", picking_id)],
+            fields=move_fields,
+            order="id",
+        )
+        move_lines_result = await self._client.call(
+            "stock.move.line",
+            "search_read",
+            domain=[("picking_id", "=", picking_id)],
+            fields=move_line_fields,
+            order="id",
+        )
+
+        moves: list[Move] = []
+        if isinstance(moves_result, list):
+            for move_row in moves_result:
+                if isinstance(move_row, dict):
+                    moves.append(_move_from_row(move_row))
+
+        move_lines: list[MoveLine] = []
+        if isinstance(move_lines_result, list):
+            for line_row in move_lines_result:
+                if isinstance(line_row, dict):
+                    move_lines.append(_move_line_from_row(line_row))
+
+        return TransferDetail(
+            **_transfer_kwargs(picking_metadata, [], row),
+            note=_str_or_none(row.get("note")),
+            moves=moves,
+            move_lines=move_lines,
         )

@@ -11,6 +11,9 @@ dependencies = [
     "pydantic-settings>=2",
 ]
 
+[project.scripts]
+odoo-mcp = "odoo_mcp.__main__:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8",

@@ -1,9 +1,12 @@
 # odoo-mcp
 
-An MCP (Model Context Protocol) server for **Odoo 19+ Inventory**. It gives MCP
-clients read access to products, lots/serials, stock levels, warehouses,
-locations and transfers through Odoo's External JSON-2 API (`/json/2/`) using an
-Odoo API key, built on the official MCP Python SDK v2.
+An MCP (Model Context Protocol) server for **Odoo 19+** exposing generic core ORM
+tools over Odoo's External JSON-2 API (`/json/2/`), using an Odoo API key and
+built on the official MCP Python SDK v2. It is not Inventory-specific: the
+generic `core/` package provides model discovery, schema inspection, search,
+read, count, aggregate, name search and guarded create/update/delete/action
+tools. Future domain-specific tools can live under `domains/` without changing
+server configuration.
 
 Read tools are always registered. Write tools are **opt-in**: they are absent
 from `tools/list` unless `ODOO_MCP_READ_ONLY=false`. All logs go to stderr and
@@ -12,9 +15,7 @@ never include the API key.
 ## Requirements
 
 - Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
-- Odoo 19 or newer with the `stock` application installed
-- Optional: `product_expiry` if you want to read `expiration_date` on lots via
-  `extra_fields`
+- Odoo 19 or newer
 - An Odoo API key for a user whose Odoo permissions match the operations you
   want to expose (use a dedicated user with least privilege for write access)
 
@@ -81,7 +82,9 @@ uv run odoo-mcp
 
 The MCP Python SDK v2 exposes the endpoint at `http://127.0.0.1:8000/mcp` by
 default; the exact path is provided by the SDK. Use `ODOO_MCP_HOST` and
-`ODOO_MCP_PORT` to change the bind address and port.
+`ODOO_MCP_PORT` to change the bind address and port. The server has no built-in
+authentication, so keep the bind address on localhost or put it behind a
+trusted proxy.
 
 ## Configuration
 
@@ -97,7 +100,7 @@ the working directory.
 | `ODOO_MCP_TRANSPORT` | no | `stdio` | Transport: `stdio` or `streamable-http` |
 | `ODOO_MCP_HOST` | no | `127.0.0.1` | Bind host for `streamable-http` |
 | `ODOO_MCP_PORT` | no | `8000` | Bind port for `streamable-http` (1–65535) |
-| `ODOO_TIMEOUT` | no | `30` | Per-request timeout in seconds for Odoo JSON-2 calls |
+| `ODOO_TIMEOUT` | no | `30` | Per-request timeout in seconds for Odoo JSON-2 calls (`> 0`) |
 | `ODOO_MCP_LOG_LEVEL` | no | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` |
 
 Sensitive values belong in `.env` or the MCP client's environment, never in
@@ -107,160 +110,161 @@ strips it from tool errors and redacts the API key before logging debug details.
 ## Tool catalog
 
 All Odoo traffic uses `POST {ODOO_URL}/json/2/<model>/<method>` with the API
-key. Many2one values are normalized to `RecordRef` objects (`id`, `name`), and
-optional `extra_fields` values are returned in an `extra` dictionary.
+key. Every tool that takes `model` expects an Odoo ORM model name, for example
+`product.product` or `res.partner`; the model must pass the policy rules
+described in [Security](#security).
 
-Every `product_id` (and `lot.product`) refers to a **`product.product` variant
-id**, not a `product.template` id. Prefer returned ids over names in follow-up
-calls.
-
-Paginated read tools return `Page[T]` with four fields: `items`, `total` (from
-Odoo `search_count`, or the number of grouped stock levels), `limit` (default
-`20`, maximum `100`), and `offset` (`>= 0`).
+Paginated read tools return `Page[T]` with four fields: `items`, `total`,
+`limit` (default `20`, allowed range `1..100`) and `offset` (`>= 0`, default
+`0`). Batch inputs accept `1..100` entries: positive record ids for id-based
+tools, or value mappings for `create_records`. Outputs are raw decoded JSON-2
+values unless a normalized return type is noted.
 
 ### Read tools (always registered)
 
-| Tool | Main inputs | Output |
-| --- | --- | --- |
-| `search_products` | `query?`, `tracking?` (`none`/`lot`/`serial`), `include_archived=False`, `limit=20`, `offset=0`, `extra_fields?` | `Page[ProductSummary]` (`id`, `name`, `sku`, `type`, `is_storable`, `tracking`, `list_price`, `qty_available`, `free_qty`, `uom`, `extra`) |
-| `get_product` | `product_id`, `extra_fields?` | `ProductDetail` (summary fields plus `description`, `barcode`, `active`, `extra`) |
-| `search_lots` | `product_id?`, `query?`, `limit=20`, `offset=0`, `extra_fields?` | `Page[LotSummary]` (`id`, `name`, `product`, `product_qty`, `ref`, `extra`); `query` matches lot name and ref |
-| `get_stock_levels` | `product_id?`, `warehouse_id?`, `location_id?`, `lot_id?`, `include_zero=False`, `limit=20`, `offset=0`, `extra_fields?` | `Page[StockLevel]` (`product`, `location`, `lot`, `quantity`, `reserved_quantity`, `available_quantity`, `extra`); grouped by product, location and lot |
-| `list_warehouses` | — | `list[Warehouse]` (`id`, `name`, `code`, `stock_location`) |
-| `search_locations` | `warehouse_id?`, `usage?`, `query?`, `limit=20`, `offset=0`, `extra_fields?` | `Page[Location]` (`id`, `name`, `complete_name`, `usage`, `location`, `warehouse`, `extra`) |
-| `search_transfers` | `state?`, `query?`, `limit=20`, `offset=0`, `extra_fields?` | `Page[TransferSummary]` (`id`, `name`, `state`, `origin`, `partner`, `picking_type`, `source_location`, `destination_location`, `scheduled_date`, `date_done`, `extra`); `query` matches name and origin |
-| `get_transfer` | `picking_id` | `TransferDetail` with nested `moves` and `move_lines` (including `lot` / `lot_name`, quantities and locations) |
-| `describe_model` | `model` (allowlisted Inventory model), `query?` | Field metadata (`name`, `type`, `string`, `relation`, `readonly`, `required`, `store`, `selection`) |
+| Tool | Parameters (defaults/bounds) | Return type | Odoo methods |
+| --- | --- | --- | --- |
+| `list_models` | `query?`, `offset=0` (`>= 0`), `limit=20` (`1..100`) | `Page[ModelInfo]` (`items`: `model`, `name`; `total`) | `ir.model` `search_count`, `search_read` |
+| `get_model_schema` | `model`, `allfields?` (`list[str]` field-name filter), `attributes?` (`list[str]`) | `dict[str, Any]` raw `fields_get` mapping | `fields_get` |
+| `search_records` | `model`, `domain?`, `fields?` (`list[str]`), `offset=0` (`>= 0`), `limit=20` (`1..100`), `order?` | `Page[dict[str, Any]]` | `search_count`, `search_read` |
+| `get_records` | `model`, `ids` (`1..100` positive ints), `fields?` (`list[str]`), `load?` | `list[dict[str, Any]]` raw read result | `read` |
+| `count_records` | `model`, `domain?`, `limit?` (`>= 1`) | `int` | `search_count` |
+| `aggregate_records` | `model`, `domain?`, `groupby?`, `aggregates?`, `having?`, `offset=0` (`>= 0`), `limit=20` (`1..100`), `order?` | `list[dict[str, Any]]` raw grouped result | `formatted_read_group` |
+| `name_search_records` | `model`, `name=""`, `domain?`, `operator="ilike"`, `limit=20` (`1..100`) | `list[RecordRef]` (`id`, `name`) | `name_search` |
 
-`get_stock_levels` reads internal quants by default. `location_id` and
-`warehouse_id` include child locations; `include_zero=False` hides groups whose
-quantity and reserved quantity are both zero.
+Notes:
+
+- `model` is the Odoo ORM model name (technical name). Use `list_models` to
+  discover technical names visible to the API user; denied models are excluded
+  from both `items` and `total`.
+- `fields=None` defaults to `["display_name"]` in `search_records` and
+  `get_records`. Use `search_records(model=..., fields=["id"])` to retrieve ids
+  only.
+- `get_model_schema.allfields` is a `list[str]` filter restricting which field
+  names `fields_get` returns; omit it for all fields. `attributes` optionally
+  restricts which field attributes are included.
+- `aggregate_records` passes `domain`, `groupby`, `aggregates` and `having`
+  through to Odoo's `formatted_read_group` and returns the raw decoded result.
+- `name_search_records` returns normalized `RecordRef` objects (`id`, `name`)
+  and fails closed if Odoo returns an unexpected response shape.
 
 ### Write tools (registered only when `ODOO_MCP_READ_ONLY=false`)
 
-| Tool | Main inputs | Behavior |
-| --- | --- | --- |
-| `create_product` | `name`, `sku?`, `product_type="consu"` (`consu`/`service`), `is_storable=True`, `tracking="none"` (`none`/`lot`/`serial`), `list_price=0.0`, `uom_id?`, `extra_values?` | Creates a single-variant `product.template` and returns `ProductDetail` with its `product.product` variant id |
-| `update_product` | `product_id`, `name?`, `sku?`, `list_price?`, `description?`, `extra_values?` | Partial update of supplied fields; returns `ProductDetail` |
-| `adjust_stock` | `product_id`, `location_id`, `quantity` (`>= 0`), `lot_id?`, `lot_name?`, `reason?` | Sets inventory quantity on `stock.quant` and applies it via `action_apply_inventory`; returns the resulting `StockLevel` |
-| `create_transfer` | `transfer_type` (`incoming`/`outgoing`/`internal`), `warehouse_id`, `lines: list[TransferLineInput]` (`product_id`, `quantity`, `lot_id?`, `lot_name?`), `source_location_id?`, `destination_location_id?`, `origin?`, `note?` | Creates a picking and moves, confirms and assigns, writes explicit move lines for lot/serial products; returns `TransferDetail` |
-| `validate_transfer` | `picking_id` | Verifies the picking is `assigned` with complete moves and lots, then calls `button_validate`; returns the final `TransferDetail` |
+| Tool | Parameters (defaults/bounds) | Return type | Odoo methods |
+| --- | --- | --- | --- |
+| `create_records` | `model`, `vals_list` (`1..100` dicts, one per record) | `list[int]` created record ids | `create` |
+| `update_records` | `model`, `ids` (`1..100` positive ints), `vals` (`dict`) | `bool` | `write` |
+| `delete_records` | `model`, `ids` (`1..100` positive ints) | `bool` | `unlink` |
+| `execute_action` | `model`, `method`, `ids?` (`1..100` positive ints), `params?` (`dict`) | `Any` raw decoded JSON-2 result | `<method>` |
 
-`create_product` only accepts `consu` and `service` (never `combo`). For
-`service` products `is_storable` is forced to `false`, and `tracking` must be
-`none`. Tracking `lot` or `serial` requires `type="consu"` and
-`is_storable=True`. `uom_id` defaults to `uom.product_uom_unit`.
+Notes:
 
-In `update_product`, `name`, `list_price` and `description` are written on the
-template (affecting all of its variants), while `sku` (`default_code`) and
-`extra_values` are written on the variant identified by `product_id`.
+- `create_records` returns a `list[int]` even when Odoo returns a single
+  integer id for a one-record create; non-int/list responses fail closed with a
+  tool error rather than fabricating ids.
+- `execute_action` calls a public action or helper method on the model.
+  `params` is forwarded as named keyword arguments (kwargs) to Odoo, so it is
+  used for method parameters such as `fields_list` or `vals`. Its keys must not
+  include the reserved names `ids`, `model` or `method`; `context` is allowed
+  and is sent as the JSON-2 `context` payload.
+- `execute_action` refuses the reserved CRUD/search methods and any private
+  method starting with `_` (see [Security](#security)).
+- All write tools emit a metadata-only audit record; field values are never
+  logged.
 
-### Lot and serial behavior
+## Security
 
-`stock.lot` represents both lots and serials: for `serial`, each lot is one
-serial with at most one unit on hand. Use `search_lots` to find `lot_id` by
-product or by name/ref; `product_qty` is Odoo's current quantity for that lot.
+- **Read-only by default:** with `ODOO_MCP_READ_ONLY=true` (the default), the 4
+  write tools are not registered at all, so clients cannot see them via
+  `tools/list`. `ToolPolicyMiddleware` also denies calls to write tool names
+  while the server is read-only, even if a client invokes them directly
+  (defense in depth) — the denial happens before any handler runs.
+- **Fixed model denylist:** denied model prefixes are `ir.`, `base.` and
+  `base_import.`; denied exact models are `res.users`, `res.users.apikeys`,
+  `res.users.log`, `res.groups`, `res.groups.privilege` and
+  `res.config.settings`. The denylist is fixed in code: there are no allowlist
+  environment variables and no extra configuration variables.
+- **Reserved action methods:** `execute_action` refuses the reserved methods
+  `search_read`, `search`, `search_count`, `read`, `create`, `write`, `unlink`,
+  `fields_get`, `formatted_read_group` and `name_search`. Private methods
+  starting with `_` are also denied.
+- **Canonical validation:** model names must match
+  `^[a-z0-9_]+(\.[a-z0-9_]+)*$` and action method names must match
+  `^[A-Za-z][A-Za-z0-9_]*$`. Non-canonical input (for example uppercase,
+  whitespace, `/` or `..`) is rejected as-is; the server never strips or
+  lowercases input. Non-string values are rejected too.
+- **Defense in depth:** `ToolPolicyMiddleware` vets every `tools/call` before
+  dispatch, and `OdooService` re-checks model/method policy plus input bounds
+  before calling Odoo. Policy denials return a tool error result; they do not
+  crash the server or reach Odoo.
+- **Odoo ACL is authoritative:** the permissions of the user owning the API key
+  are the final layer. Use a dedicated Odoo user with minimum required access.
+- **Audit logging:** every write tool emits a structured JSON record to the
+  `odoo_mcp.audit` logger on stderr with metadata only: tool name, target,
+  success, model, ids, count, field names and method. Field values, payloads
+  and API keys are never logged. Odoo `debug` tracebacks are stripped from tool
+  errors and the API key is redacted in debug logs.
+- **Annotations:** read tools carry `read_only_hint=true` and write tools carry
+  appropriate annotations (`destructive_hint` for deletes and
+  `execute_action`) so hosts can decide when to ask for confirmation. The server
+  also instructs clients to confirm before any data change.
+- **Extension:** adding a domain package under `domains/` does not require any
+  new configuration or allowlist environment variables.
+- **Limits:** JSON-2 requests are not retried automatically; timeouts and
+  network errors surface as safe tool errors. There are no Odoo wizard handlers
+  and no arbitrary Python execution tool.
 
-- `lot_id` and `lot_name` are **mutually exclusive** on every tool line.
-- Untracked products (`tracking="none"`) reject both `lot_id` and `lot_name`.
-- Lot- and serial-tracked products require exactly one of `lot_id` or
-  `lot_name`.
-- `adjust_stock`: lot quantity may be `>= 0`; serial quantity must be `0` or
-  `1`. `lot_name` reuses a matching lot for that product or creates a new
-  `stock.lot` when it does not exist.
-- `create_transfer`: line quantity must be `> 0`; serial line quantity must be
-  exactly `1`. Duplicate `(product, lot)` lines in the same transfer are
-  rejected. For `incoming`, a new `lot_name` is passed to Odoo on the move line
-  so the lot is created on validation. For `outgoing` and `internal`, the lot
-  must already exist.
-- Tracked `outgoing` and `internal` transfers allocate available quantity
-  (`quantity - reserved_quantity`) against real quants in the source location
-  subtree and emit one move line per source child location. This prevents Odoo
-  from driving a parent location's quant negative when stock sits on a child
-  shelf.
-- `validate_transfer` accepts only `assigned` transfers and does not handle
-  wizards or backorders. Each move's done `quantity` must equal its demand
-  `product_uom_qty` (within 1e-6), and demand must be `> 0`; shortages or
-  over-quantities are rejected. If Odoo returns a wizard dict, the tool returns
-  a safe error instead.
+### Discovering fields and custom fields
 
-### Custom fields and model discovery
-
-`describe_model` calls `fields_get` on an allowlist of Inventory models and
-caches the result per `InventoryService` instance (effectively per server
-lifespan/process in normal CLI runs):
-
-`product.product`, `product.template`, `stock.quant`, `stock.picking`,
-`stock.move`, `stock.move.line`, `stock.lot`, `stock.warehouse`,
-`stock.location`, `stock.picking.type`, `uom.uom`.
-
-Any other model (for example `res.partner`) is rejected. Use `query` to match
-field names or labels, such as `query="warranty"` to find a custom
-`x_warranty_months` field.
-
-`extra_fields` is available on read tools. Every requested field is validated
-against `fields_get` (an unknown field produces a tool error), and values are
-returned under `extra`; `many2one` values are normalized to `RecordRef` dicts.
-When `product_expiry` is installed, `search_lots` can read expiration dates:
-
-```json
-{
-  "name": "search_lots",
-  "arguments": {"query": "LOT-INK", "extra_fields": ["expiration_date"]}
-}
-```
-
-`extra_values` is available on the product write tools. It accepts only fields
-that exist in `fields_get`, have `store=True` and `readonly=False`, are of a
-supported scalar type (`char`, `text`, `integer`, `float`, `boolean`, `date`,
-`datetime`, `selection`, `many2one`), and are not core managed fields (`id`,
-`type`, `is_storable`, `tracking`, `uom_id`, `active`, `state`, `company_id`,
-`name`, `default_code`, `list_price`, `description`). Unknown, readonly,
-non-stored, managed and other relational fields (such as `one2many` and
-`many2many`) are rejected with a tool error. `many2one` values take an integer
-id or `null`; `selection` values must be valid option keys.
+Use `list_models` to find a model and `get_model_schema` to inspect its fields
+before reading or writing:
 
 ```json
 {
-  "name": "create_product",
+  "name": "get_model_schema",
   "arguments": {
-    "name": "Warranty example",
-    "sku": "EXAMPLE-001",
-    "extra_values": {"x_warranty_months": 12}
+    "model": "product.product",
+    "attributes": ["type", "string"]
   }
 }
 ```
 
-## Safety and limits
+Then query records generically, including custom fields that exist on the
+model:
 
-- Read-only by default: with `ODOO_MCP_READ_ONLY=true` (the default), write
-  tools are not registered at all, so clients cannot see or invoke them via
-  `tools/list`.
-- Tools carry MCP annotations (`read_only_hint`, `destructive_hint`,
-  `idempotent_hint`, `open_world_hint`) so hosts can decide when to ask for
-  confirmation. The server also instructs clients to confirm before changes.
-- Every write tool emits a structured JSON audit record to the
-  `odoo_mcp.audit` logger on stderr, including the tool name, target, success
-  and details. The API key is never logged; Odoo `debug` tracebacks are
-  stripped from tool errors.
-- `adjust_stock.reason` is **audit-only**: it is recorded in the local audit
-  log and is never sent to or stored in Odoo.
-- `adjust_stock` is intentionally multi-call and non-atomic (optional lot
-  create, quant create/write, `action_apply_inventory`, read-back). Concurrent
-  adjustments can race; there is no rollback across the Odoo calls.
-- There are no delete tools, no arbitrary ORM call tool, and no Odoo wizard
-  handling (including backorder confirmation).
-- Odoo permissions for the user owning the API key are authoritative. Use a
-  dedicated Odoo user with the minimum required access.
-- JSON-2 requests are not retried automatically; timeouts and network errors
-  surface as safe tool errors.
+```json
+{
+  "name": "search_records",
+  "arguments": {
+    "model": "product.product",
+    "domain": [["name", "ilike", "paper"]],
+    "fields": ["id", "name", "x_warranty_months"]
+  }
+}
+```
+
+### Discovering and calling an action
+
+Use `get_model_schema` to confirm a model and `execute_action` to invoke a
+public method that is not one of the reserved CRUD/search methods:
+
+```json
+{
+  "name": "execute_action",
+  "arguments": {
+    "model": "product.product",
+    "method": "default_get",
+    "params": {"fields_list": ["type"]}
+  }
+}
+```
 
 ## Development
 
-For a local Odoo 19 + PostgreSQL stack with seeded Inventory data, see
-[`dev/odoo19/README.md`](dev/odoo19/README.md). Postgres runs only inside the
-Docker network and does not publish a host port. Sensitive values live in
-`dev/odoo19/.env`, which is not committed.
+For a local Odoo 19 + PostgreSQL stack with seeded sample data (products, lots,
+stock and transfers), see [`dev/odoo19/README.md`](dev/odoo19/README.md).
+Postgres runs only inside the Docker network and does not publish a host port.
+Sensitive values live in `dev/odoo19/.env`, which is not committed.
 
 Unit tests and quality gates:
 
@@ -288,8 +292,7 @@ $env:ODOO_TEST_DATABASE = "<test-database>"
 uv run pytest -m integration -v
 ```
 
-These tests create products, lots, stock adjustments and transfers with a
-unique run identifier in every generated name, SKU, lot, serial and origin.
-They **mutate the database and never delete records**. Run them only against a
-disposable seeded development stack — never against production. Do not commit
-the `ODOO_TEST_*` values or any API key.
+These tests exercise the generic tools against a seeded development stack;
+they **mutate the database** (creating, updating and deleting test records) and
+are intended for a disposable seeded development environment only — never run
+them against production. Do not commit the `ODOO_TEST_*` values or any API key.

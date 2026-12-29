@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from odoo_mcp.core.client import OdooClient
@@ -9,6 +10,7 @@ from odoo_mcp.core.errors import OdooServerError, OperationError
 from odoo_mcp.core.policy import (
     DENIED_MODEL_PREFIXES,
     DENIED_MODELS,
+    RESERVED_ACTION_PARAM_KEYS,
     check_action_method,
     check_model,
 )
@@ -429,8 +431,12 @@ class OdooService:
         if ids is not None:
             _validate_ids(ids)
         call_params = {} if params is None else params
-        if not isinstance(call_params, dict):
+        if not isinstance(call_params, Mapping):
             raise OperationError("params must be a dict")
-        if "ids" in call_params:
-            raise OperationError("params must not contain 'ids'")
+        reserved = sorted(RESERVED_ACTION_PARAM_KEYS.intersection(call_params))
+        if reserved:
+            keys = ", ".join(f"'{key}'" for key in reserved)
+            raise OperationError(f"params must not contain {keys}")
+        if "context" in call_params and not isinstance(call_params["context"], Mapping):
+            raise OperationError("params 'context' must be a mapping")
         return await self._client.call(model, method, ids=ids, **call_params)

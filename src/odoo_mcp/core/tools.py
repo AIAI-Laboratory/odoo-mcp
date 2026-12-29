@@ -1,6 +1,6 @@
 """MCP registration for generic Odoo core tools."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -11,7 +11,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from odoo_mcp.core.errors import OdooError, OperationError, PolicyError
-from odoo_mcp.core.policy import CORE_WRITE_TOOL_NAMES
+from odoo_mcp.core.policy import CORE_WRITE_TOOL_NAMES, RESERVED_ACTION_PARAM_KEYS
 from odoo_mcp.core.safety import audit_write
 from odoo_mcp.core.schemas import (
     DEFAULT_PAGE_SIZE,
@@ -48,8 +48,6 @@ _DESTRUCTIVE = ToolAnnotations(
     idempotent_hint=False,
     open_world_hint=False,
 )
-
-_RESERVED_ACTION_PARAM_KEYS: frozenset[str] = frozenset({"ids", "model", "method"})
 
 READ_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -111,10 +109,12 @@ def _check_action_params(
         OperationError: If ``params`` contains a reserved key.
     """
     if isinstance(params, dict):
-        reserved = sorted(_RESERVED_ACTION_PARAM_KEYS.intersection(params))
+        reserved = sorted(RESERVED_ACTION_PARAM_KEYS.intersection(params))
         if reserved:
             keys = ", ".join(f"'{key}'" for key in reserved)
             raise OperationError(f"params must not contain {keys}")
+        if "context" in params and not isinstance(params["context"], Mapping):
+            raise OperationError("params 'context' must be a mapping")
     return params
 
 

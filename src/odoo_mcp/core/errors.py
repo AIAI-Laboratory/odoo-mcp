@@ -1,4 +1,4 @@
-"""Exception types shared by the Odoo client and domain services."""
+"""Exception types shared by the Odoo client, core service and core tools."""
 
 
 class OperationError(Exception):

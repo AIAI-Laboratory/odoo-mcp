@@ -42,6 +42,9 @@ RESERVED_ACTION_METHODS: frozenset[str] = frozenset(
 CORE_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
     {"create_records", "update_records", "delete_records", "execute_action"}
 )
+RESERVED_ACTION_PARAM_KEYS: frozenset[str] = frozenset(
+    {"ids", "model", "method", "self"}
+)
 
 _MODEL_RE = re.compile(r"^[a-z0-9_]+(\.[a-z0-9_]+)*$")
 _METHOD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
@@ -172,7 +175,9 @@ class ToolPolicyMiddleware(MethodMiddleware):
             if params.name in self._write_tools:
                 arguments = params.arguments or {}
                 model = arguments.get("model")
-                target = model if isinstance(model, str) else "unknown"
+                target = (
+                    f"model:{model}" if isinstance(model, str) and model else "unknown"
+                )
                 audit_write(
                     params.name,
                     target,

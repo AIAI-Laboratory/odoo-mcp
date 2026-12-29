@@ -1,4 +1,4 @@
-"""Shared Pydantic schemas used across domain models and tools."""
+"""Shared Pydantic schemas used by core services and tools."""
 
 from pydantic import BaseModel
 

@@ -12,7 +12,8 @@ def make_policy_server(called, *, read_only=True):
         "policy-test",
         middleware=[
             ToolPolicyMiddleware(
-                read_only=read_only, write_tools=frozenset({"create_records"})
+                read_only=read_only,
+                write_tools=frozenset({"create_records", "execute_action"}),
             )
         ],
     )
@@ -50,6 +51,7 @@ async def test_read_only_denies_write_before_handler(caplog):
     assert called == []
     assert any(
         '"tool": "create_records"' in r.getMessage()
+        and '"target": "model:product.product"' in r.getMessage()
         and '"success": false' in r.getMessage()
         for r in caplog.records
     )
@@ -75,9 +77,10 @@ async def test_denied_model_and_non_string_model_return_tool_error():
     assert called == []
 
 
-async def test_execute_action_policy_checks_method():
+async def test_execute_action_policy_checks_method(caplog):
     called = []
     server = make_policy_server(called, read_only=False)
+    caplog.set_level(logging.INFO, logger="odoo_mcp.audit")
     async with Client(server) as client:
         denied = await client.call_tool(
             "execute_action", {"model": "product.product", "method": "write"}
@@ -90,6 +93,12 @@ async def test_execute_action_policy_checks_method():
     assert "execute_action" in text(denied)
     assert ok.is_error is False
     assert called == [("execute_action", "product.product", "action_confirm")]
+    assert any(
+        '"tool": "execute_action"' in r.getMessage()
+        and '"target": "model:product.product"' in r.getMessage()
+        and '"success": false' in r.getMessage()
+        for r in caplog.records
+    )
 
 
 async def test_denial_logs_warning_without_arguments(caplog):
@@ -122,3 +131,23 @@ async def test_denied_write_uses_unknown_target_for_non_string_model(caplog):
         and '"success": false' in r.getMessage()
         for r in caplog.records
     )
+
+
+async def test_denied_write_uses_unknown_target_for_missing_or_empty_model(caplog):
+    called = []
+    server = make_policy_server(called, read_only=True)
+    caplog.set_level(logging.INFO, logger="odoo_mcp.audit")
+    async with Client(server) as client:
+        results = [
+            await client.call_tool("create_records", {}),
+            await client.call_tool("create_records", {"model": ""}),
+        ]
+    assert all(result.is_error is True for result in results)
+    assert called == []
+    targets = [
+        r.getMessage()
+        for r in caplog.records
+        if '"tool": "create_records"' in r.getMessage()
+    ]
+    assert len(targets) == 2
+    assert all('"target": "unknown"' in message for message in targets)

@@ -1,1 +1,1 @@
-"""Domain-agnostic core utilities: errors, schemas, Odoo client and audit log."""
+"""Generic Odoo core modules: policy, service, tools, client, schemas, errors, audit."""

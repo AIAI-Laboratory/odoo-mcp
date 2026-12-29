@@ -165,8 +165,9 @@ Notes:
 - `execute_action` calls a public action or helper method on the model.
   `params` is forwarded as named keyword arguments (kwargs) to Odoo, so it is
   used for method parameters such as `fields_list` or `vals`. Its keys must not
-  include the reserved names `ids`, `model` or `method`; `context` is allowed
-  and is sent as the JSON-2 `context` payload.
+  include the reserved names `ids`, `model`, `method` or `self`; `context` is
+  allowed, must be an object/mapping, and is sent as the JSON-2 `context`
+  payload.
 - `execute_action` refuses the reserved CRUD/search methods and any private
   method starting with `_` (see [Security](#security)).
 - All write tools emit a metadata-only audit record; field values are never

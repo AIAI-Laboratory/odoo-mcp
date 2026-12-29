@@ -80,10 +80,27 @@ async def test_execute_action_passes_ids_and_params_and_checks_policy():
         "product.product", "default_get", params={"fields_list": ["type"]}
     )
     assert fake.calls[-1].ids is None
+    calls_before = len(fake.calls)
     with pytest.raises(OperationError, match="'ids'"):
         await service.execute_action(
             "product.product", "default_get", params={"ids": [1]}
         )
+    for key in ("model", "method", "self"):
+        with pytest.raises(OperationError, match=key):
+            await service.execute_action(
+                "product.product", "default_get", params={key: "bad"}
+            )
+    with pytest.raises(OperationError, match="context"):
+        await service.execute_action(
+            "product.product", "default_get", params={"context": ["not-a-mapping"]}
+        )
+    with pytest.raises(OperationError, match="params must be a dict"):
+        await service.execute_action(
+            "product.product",
+            "default_get",
+            params=["not-a-dict"],  # type: ignore[arg-type]
+        )
+    assert len(fake.calls) == calls_before
     with pytest.raises(PolicyError):
         await service.execute_action(
             "product.product", "write", ids=[1], params={"vals": {}}

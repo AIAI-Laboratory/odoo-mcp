@@ -175,7 +175,7 @@ async def test_write_audit_records_failures_with_safe_target(caplog):
 
 async def test_execute_action_rejects_reserved_params_keys_before_service(caplog):
     sentinel = "TOP-SECRET-PARAM"
-    for key in ("ids", "model", "method"):
+    for key in ("ids", "model", "method", "self"):
         stub = SimpleNamespace(**{name: AsyncMock() for name in ALL_TOOL_NAMES})
         server = make_server(stub, read_only=False)
         with caplog.at_level(logging.INFO, logger="odoo_mcp.audit"):
@@ -205,3 +205,21 @@ async def test_execute_action_rejects_reserved_params_keys_before_service(caplog
             "method": "action_confirm",
             "ids": None,
         }
+
+
+async def test_execute_action_rejects_non_mapping_context_before_service():
+    stub = SimpleNamespace(**{name: AsyncMock() for name in ALL_TOOL_NAMES})
+    server = make_server(stub, read_only=False)
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "execute_action",
+            {
+                "model": "stock.picking",
+                "method": "action_confirm",
+                "params": {"context": ["not-a-mapping"]},
+            },
+        )
+    assert result.is_error is True
+    text = "".join(c.text for c in result.content if c.type == "text")
+    assert "context" in text
+    stub.execute_action.assert_not_awaited()

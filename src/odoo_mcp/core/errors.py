@@ -5,6 +5,10 @@ class OperationError(Exception):
     """Safe business or input validation error suitable for the model."""
 
 
+class PolicyError(Exception):
+    """Request rejected by the local security policy."""
+
+
 class OdooError(Exception):
     """Base class for errors raised while communicating with Odoo.
 

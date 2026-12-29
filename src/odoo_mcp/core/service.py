@@ -9,6 +9,7 @@ from odoo_mcp.core.errors import OdooServerError, OperationError
 from odoo_mcp.core.policy import (
     DENIED_MODEL_PREFIXES,
     DENIED_MODELS,
+    check_action_method,
     check_model,
 )
 from odoo_mcp.core.schemas import (
@@ -328,3 +329,108 @@ class OdooService:
                 raise OdooServerError("Unexpected name_search response from Odoo")
             refs.append(RecordRef(id=item[0], name=item[1]))
         return refs
+
+    async def create_records(
+        self, model: str, vals_list: list[dict[str, Any]]
+    ) -> list[int]:
+        """Create records and return the new record ids.
+
+        Args:
+            model: Odoo model name.
+            vals_list: Field value mappings, one per record to create.
+
+        Returns:
+            The list of created record ids.
+
+        Raises:
+            OperationError: If ``vals_list`` is empty, too large, or malformed.
+            OdooServerError: If the Odoo response shape is unexpected.
+        """
+        check_model(model)
+        if not isinstance(vals_list, list):
+            raise OperationError("vals_list must be a list of dicts")
+        if not vals_list or len(vals_list) > MAX_BATCH_SIZE:
+            raise OperationError(
+                f"vals_list must contain between 1 and {MAX_BATCH_SIZE} values"
+            )
+        if any(not isinstance(vals, dict) for vals in vals_list):
+            raise OperationError("vals_list must contain only dicts")
+        result = await self._client.call(model, "create", vals_list=vals_list)
+        if isinstance(result, bool):
+            raise OdooServerError("Unexpected create response from Odoo")
+        if isinstance(result, int):
+            return [result]
+        if isinstance(result, list) and all(
+            isinstance(item, int) and not isinstance(item, bool) for item in result
+        ):
+            return list(result)
+        raise OdooServerError("Unexpected create response from Odoo")
+
+    async def update_records(
+        self, model: str, ids: list[int], vals: dict[str, Any]
+    ) -> bool:
+        """Update records by id.
+
+        Args:
+            model: Odoo model name.
+            ids: Record ids to update.
+            vals: Field values to write.
+
+        Returns:
+            Whether Odoo reported success.
+        """
+        check_model(model)
+        if not isinstance(vals, dict):
+            raise OperationError("vals must be a dict")
+        _validate_ids(ids)
+        result = await self._client.call(model, "write", ids=ids, vals=vals)
+        return bool(result)
+
+    async def delete_records(self, model: str, ids: list[int]) -> bool:
+        """Delete records by id.
+
+        Args:
+            model: Odoo model name.
+            ids: Record ids to delete.
+
+        Returns:
+            Whether Odoo reported success.
+        """
+        check_model(model)
+        _validate_ids(ids)
+        result = await self._client.call(model, "unlink", ids=ids)
+        return bool(result)
+
+    async def execute_action(
+        self,
+        model: str,
+        method: str,
+        *,
+        ids: list[int] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> Any:
+        """Call a public model action method.
+
+        Args:
+            model: Odoo model name.
+            method: Public model method name.
+            ids: Optional record ids to target.
+            params: Optional named arguments forwarded to the client.
+
+        Returns:
+            The raw decoded JSON-2 result.
+
+        Raises:
+            PolicyError: If the model or action method is denied.
+            OperationError: If ids or params are invalid.
+        """
+        check_model(model)
+        check_action_method(method)
+        if ids is not None:
+            _validate_ids(ids)
+        call_params = {} if params is None else params
+        if not isinstance(call_params, dict):
+            raise OperationError("params must be a dict")
+        if "ids" in call_params:
+            raise OperationError("params must not contain 'ids'")
+        return await self._client.call(model, method, ids=ids, **call_params)

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from odoo_mcp.domains.inventory.service import InventoryService
+from odoo_mcp.core.service import OdooService
 
 
 @dataclass(frozen=True, slots=True)
@@ -10,7 +10,7 @@ class AppState:
     """State shared with MCP tools through the request context.
 
     Attributes:
-        service: Inventory service used by every inventory tool.
+        service: Odoo core service used by every core tool.
     """
 
-    service: InventoryService
+    service: OdooService

@@ -27,57 +27,20 @@ CONFIG_ENV_VARS = [
 ]
 
 READ_TOOL_NAMES = {
-    "search_products",
-    "get_product",
-    "search_lots",
-    "get_stock_levels",
-    "list_warehouses",
-    "search_locations",
-    "search_transfers",
-    "get_transfer",
-    "describe_model",
+    "list_models",
+    "get_model_schema",
+    "search_records",
+    "get_records",
+    "count_records",
+    "aggregate_records",
+    "name_search_records",
 }
 
 WRITE_TOOL_NAMES = {
-    "create_product",
-    "update_product",
-    "adjust_stock",
-    "create_transfer",
-    "validate_transfer",
-}
-
-PRODUCT_METADATA = {
-    "id": {"type": "integer", "string": "ID"},
-    "name": {"type": "char", "string": "Name", "required": True, "store": True},
-    "default_code": {"type": "char", "string": "Internal Reference"},
-    "type": {"type": "selection", "string": "Type"},
-    "is_storable": {"type": "boolean", "string": "Storable"},
-    "tracking": {"type": "selection", "string": "Tracking"},
-    "list_price": {"type": "float", "string": "Sales Price"},
-    "qty_available": {"type": "float", "string": "On Hand"},
-    "free_qty": {"type": "float", "string": "Forecasted"},
-    "uom_id": {"type": "many2one", "string": "Unit", "relation": "uom.uom"},
-    "x_warranty_months": {"type": "integer", "string": "Warranty Months"},
-    "categ_id": {
-        "type": "many2one",
-        "string": "Category",
-        "relation": "product.category",
-    },
-}
-
-PAPER_ROW = {
-    "id": 1,
-    "name": "Paper",
-    "default_code": "P-1",
-    "type": "consu",
-    "is_storable": True,
-    "tracking": "none",
-    "list_price": 0.0,
-    "qty_available": 5.0,
-    "free_qty": 5.0,
-    "uom_id": [1, "Units"],
-    "x_warranty_months": 24,
-    "categ_id": [3, "All"],
+    "create_records",
+    "update_records",
+    "delete_records",
+    "execute_action",
 }
 
 
@@ -101,26 +64,28 @@ def make_settings(**overrides) -> Settings:
 
 def paper_handler(call):
     """Fake Odoo handler for product.product search calls."""
-    if call.model == "product.product" and call.method == "fields_get":
-        return PRODUCT_METADATA
     if call.model == "product.product" and call.method == "search_count":
         return 1
     if call.model == "product.product" and call.method == "search_read":
-        return [PAPER_ROW]
+        return [{"id": 1, "display_name": "Paper"}]
     raise AssertionError(f"unexpected call {call.model}.{call.method}")
 
 
 async def test_create_server_registers_tools_by_mode():
-    """Read-only mode registers 9 read tools; writable mode 14 tools."""
+    """Read-only mode registers 7 read tools; writable mode 11 tools."""
     settings = make_settings()
     server = create_server(settings)
-    assert "search" in server.instructions
+    assert "list_models" in server.instructions
+    assert "get_model_schema" in server.instructions
+    assert "search_records" in server.instructions
+    assert "get_records" in server.instructions
     assert "read-only" in server.instructions.lower()
+    assert "Write tools are not registered in read-only mode" in server.instructions
 
     async with Client(server) as client:
         listed = await client.list_tools()
     names = {tool.name for tool in listed.tools}
-    assert len(listed.tools) == 9
+    assert len(listed.tools) == 7
     assert names == READ_TOOL_NAMES
     assert not (names & WRITE_TOOL_NAMES)
 
@@ -131,7 +96,7 @@ async def test_create_server_registers_tools_by_mode():
     async with Client(writable_server) as client:
         listed_writable = await client.list_tools()
     names_writable = {tool.name for tool in listed_writable.tools}
-    assert len(listed_writable.tools) == 14
+    assert len(listed_writable.tools) == 11
     assert names_writable == READ_TOOL_NAMES | WRITE_TOOL_NAMES
 
 
@@ -143,17 +108,39 @@ async def test_create_server_uses_injected_client_for_tool_calls():
     server = create_server(settings, client=fake)
 
     async with Client(server) as client:
-        result = await client.call_tool("search_products", {})
+        result = await client.call_tool("search_records", {"model": "product.product"})
 
     assert result.is_error is False
     structured = result.structured_content
     assert structured["total"] == 1
-    assert len(structured["items"]) == 1
+    assert structured["items"][0]["display_name"] == "Paper"
     pairs = {(call.model, call.method) for call in fake.calls}
-    assert ("product.product", "fields_get") in pairs
     assert ("product.product", "search_count") in pairs
     assert ("product.product", "search_read") in pairs
     fake.aclose.assert_not_awaited()
+
+
+async def test_server_middleware_blocks_denied_execute_action():
+    fake = FakeOdooClient(lambda call: (_ for _ in ()).throw(AssertionError("called")))
+    settings = make_settings(odoo_mcp_read_only=False)
+    server = create_server(settings, client=fake)
+    async with Client(server) as client:
+        denied = await client.call_tool(
+            "execute_action",
+            {
+                "model": "product.product",
+                "method": "write",
+                "ids": [1],
+                "params": {"vals": {"name": "X"}},
+            },
+        )
+        denied_model = await client.call_tool("search_records", {"model": "ir.model"})
+    assert denied.is_error is True
+    assert "execute_action" in "".join(
+        c.text for c in denied.content if c.type == "text"
+    )
+    assert denied_model.is_error is True
+    assert fake.calls == []
 
 
 async def test_create_server_constructs_and_closes_owned_json2_client(monkeypatch):

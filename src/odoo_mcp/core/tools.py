@@ -22,6 +22,7 @@ from odoo_mcp.core.schemas import (
     RecordRef,
 )
 from odoo_mcp.core.service import OdooService
+from odoo_mcp.runtime import AppState
 
 _READ = ToolAnnotations(
     read_only_hint=True,
@@ -118,7 +119,7 @@ def _check_action_params(
 
 
 async def run_tool_call[T](
-    ctx: Context[Any],
+    ctx: Context[AppState],
     call: Callable[[OdooService], Awaitable[T]],
     *,
     audit: _ToolAudit | None = None,
@@ -185,7 +186,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
     @mcp.tool(annotations=_READ)
     async def list_models(
-        ctx: Context[Any],
+        ctx: Context[AppState],
         query: Annotated[
             str | None,
             Field(
@@ -236,7 +237,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
     @mcp.tool(annotations=_READ)
     async def get_model_schema(
-        ctx: Context[Any],
+        ctx: Context[AppState],
         model: Annotated[
             str,
             Field(description="Odoo ORM model name, for example product.product."),
@@ -284,7 +285,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
     @mcp.tool(annotations=_READ)
     async def search_records(
-        ctx: Context[Any],
+        ctx: Context[AppState],
         model: Annotated[
             str,
             Field(description="Odoo ORM model name, for example product.product."),
@@ -351,7 +352,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
     @mcp.tool(annotations=_READ)
     async def get_records(
-        ctx: Context[Any],
+        ctx: Context[AppState],
         model: Annotated[
             str,
             Field(description="Odoo ORM model name, for example product.product."),
@@ -403,7 +404,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
     @mcp.tool(annotations=_READ)
     async def count_records(
-        ctx: Context[Any],
+        ctx: Context[AppState],
         model: Annotated[
             str,
             Field(description="Odoo ORM model name, for example product.product."),
@@ -442,7 +443,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
     @mcp.tool(annotations=_READ)
     async def aggregate_records(
-        ctx: Context[Any],
+        ctx: Context[AppState],
         model: Annotated[
             str,
             Field(description="Odoo ORM model name, for example stock.quant."),
@@ -516,7 +517,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
     @mcp.tool(annotations=_READ)
     async def name_search_records(
-        ctx: Context[Any],
+        ctx: Context[AppState],
         model: Annotated[
             str,
             Field(description="Odoo ORM model name, for example product.product."),
@@ -574,7 +575,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
         @mcp.tool(annotations=_CREATE)
         async def create_records(
-            ctx: Context[Any],
+            ctx: Context[AppState],
             model: Annotated[
                 str,
                 Field(description="Odoo ORM model name, for example product.product."),
@@ -633,7 +634,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
         @mcp.tool(annotations=_UPDATE)
         async def update_records(
-            ctx: Context[Any],
+            ctx: Context[AppState],
             model: Annotated[
                 str,
                 Field(description="Odoo ORM model name, for example product.product."),
@@ -691,7 +692,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
         @mcp.tool(annotations=_DESTRUCTIVE)
         async def delete_records(
-            ctx: Context[Any],
+            ctx: Context[AppState],
             model: Annotated[
                 str,
                 Field(description="Odoo ORM model name, for example product.product."),
@@ -738,7 +739,7 @@ def register_core_tools(mcp: MCPServer, *, read_only: bool = True) -> None:
 
         @mcp.tool(annotations=_DESTRUCTIVE)
         async def execute_action(
-            ctx: Context[Any],
+            ctx: Context[AppState],
             model: Annotated[
                 str,
                 Field(description="Odoo ORM model name, for example stock.picking."),

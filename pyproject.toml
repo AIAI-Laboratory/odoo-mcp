@@ -49,7 +49,6 @@ convention = "google"
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["D"]
 "src/odoo_mcp/core/tools.py" = ["D417"]
-"src/odoo_mcp/domains/inventory/tools.py" = ["D417"]
 
 [tool.mypy]
 strict = true

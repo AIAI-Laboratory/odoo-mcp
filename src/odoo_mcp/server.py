@@ -7,15 +7,15 @@ from mcp.server import MCPServer
 
 from odoo_mcp.config import Settings
 from odoo_mcp.core.client import Json2Client, OdooClient
-from odoo_mcp.domains.inventory.service import InventoryService
-from odoo_mcp.domains.inventory.tools import register_tools
+from odoo_mcp.core.policy import CORE_WRITE_TOOL_NAMES, ToolPolicyMiddleware
+from odoo_mcp.core.service import OdooService
+from odoo_mcp.core.tools import register_core_tools
 from odoo_mcp.runtime import AppState
 
 _INSTRUCTIONS = (
-    "Use the search_* and list_* tools to find record ids, "
-    "then call get_* tools with those ids. "
-    "Use the describe_model tool to discover the custom fields of an allowed model. "
-    "Confirm with the user before any stock or data change."
+    "Use list_models and get_model_schema to discover models and their fields. "
+    "Use search_records, get_records, and count_records to read records. "
+    "Confirm with the user before any data change."
 )
 
 
@@ -45,7 +45,7 @@ def create_server(
     *,
     client: OdooClient | None = None,
 ) -> MCPServer:
-    """Create the MCP server for the inventory domain.
+    """Create the MCP server with generic Odoo core tools.
 
     Args:
         settings: Application settings.
@@ -69,7 +69,7 @@ def create_server(
             active: OdooClient = owned
         else:
             active = client
-        service = InventoryService(active)
+        service = OdooService(active)
         try:
             yield AppState(service=service)
         finally:
@@ -80,6 +80,12 @@ def create_server(
         "odoo-mcp",
         instructions=_instructions(settings.odoo_mcp_read_only),
         lifespan=lifespan,
+        middleware=[
+            ToolPolicyMiddleware(
+                read_only=settings.odoo_mcp_read_only,
+                write_tools=CORE_WRITE_TOOL_NAMES,
+            )
+        ],
     )
-    register_tools(mcp, read_only=settings.odoo_mcp_read_only)
+    register_core_tools(mcp, read_only=settings.odoo_mcp_read_only)
     return mcp

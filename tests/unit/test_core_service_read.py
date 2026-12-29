@@ -128,6 +128,15 @@ async def test_get_records_read_load_and_validation():
         await service.get_records("product.product", list(range(1, 102)))
 
 
+@pytest.mark.parametrize("bad_ids", [["1"], [True], [0], [-1], [1, "2"]])
+async def test_get_records_rejects_invalid_id_elements(bad_ids):
+    fake = FakeOdooClient(lambda c: [])
+    service = OdooService(fake)
+    with pytest.raises(OperationError, match="positive integers"):
+        await service.get_records("product.product", bad_ids)
+    assert fake.calls == []
+
+
 async def test_count_records_and_limit_omission():
     fake = FakeOdooClient(lambda c: 9)
     service = OdooService(fake)

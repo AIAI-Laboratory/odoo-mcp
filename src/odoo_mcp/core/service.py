@@ -44,12 +44,19 @@ def _validate_ids(ids: list[int]) -> None:
         ids: Record identifiers.
 
     Raises:
-        OperationError: If ids is empty or too large.
+        OperationError: If ids is empty, too large, or contains invalid elements.
     """
     if not ids:
         raise OperationError("ids must not be empty")
     if len(ids) > MAX_BATCH_SIZE:
         raise OperationError(f"ids must contain at most {MAX_BATCH_SIZE} values")
+    for record_id in ids:
+        if (
+            isinstance(record_id, bool)
+            or not isinstance(record_id, int)
+            or record_id < 1
+        ):
+            raise OperationError("ids must contain only positive integers")
 
 
 class OdooService:

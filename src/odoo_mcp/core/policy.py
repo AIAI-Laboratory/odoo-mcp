@@ -1,10 +1,18 @@
 """Canonical model/method validation and fixed local security policy."""
 
+import logging
 import re
 from collections.abc import Mapping, Set
 from typing import Any
 
+from mcp.server import MethodHandler, MethodMiddleware
+from mcp.server.context import ServerRequestContext
+from mcp.types import CallToolRequestParams, CallToolResult, Result, TextContent
+
 from odoo_mcp.core.errors import PolicyError
+from odoo_mcp.core.safety import audit_write
+
+logger = logging.getLogger("odoo_mcp.core.policy")
 
 DENIED_MODEL_PREFIXES: tuple[str, ...] = ("ir.", "base.", "base_import.")
 DENIED_MODELS: frozenset[str] = frozenset(
@@ -121,3 +129,58 @@ def check_tool_call(
     if tool == "execute_action":
         method = args.get("method")
         check_action_method(method)
+
+
+class ToolPolicyMiddleware(MethodMiddleware):
+    """Vet every ``tools/call`` against the fixed local security policy."""
+
+    def __init__(self, read_only: bool, write_tools: Set[str]) -> None:
+        """Store read-only mode and the set of write tool names.
+
+        Args:
+            read_only: Whether write tools are denied.
+            write_tools: Names of tools that require write mode.
+        """
+        self._read_only = read_only
+        self._write_tools = write_tools
+
+    async def on_call_tool(
+        self,
+        ctx: ServerRequestContext[Any],
+        params: CallToolRequestParams,
+        call_next: MethodHandler[CallToolRequestParams, Result],
+    ) -> Result:
+        """Check policy before dispatching a tool call.
+
+        Args:
+            ctx: Server request context.
+            params: Validated ``tools/call`` parameters.
+            call_next: Next middleware or tool handler.
+
+        Returns:
+            The tool result, or an error result when policy denies the call.
+        """
+        try:
+            check_tool_call(
+                params.name,
+                params.arguments,
+                read_only=self._read_only,
+                write_tools=self._write_tools,
+            )
+        except PolicyError as exc:
+            logger.warning("policy denied tool %s: %s", params.name, exc)
+            if params.name in self._write_tools:
+                arguments = params.arguments or {}
+                model = arguments.get("model")
+                target = model if isinstance(model, str) else "unknown"
+                audit_write(
+                    params.name,
+                    target,
+                    success=False,
+                    error=f"policy denied: {exc}",
+                )
+            return CallToolResult(
+                content=[TextContent(type="text", text=str(exc))],
+                is_error=True,
+            )
+        return await call_next(ctx, params)

@@ -262,10 +262,10 @@ public method that is not one of the reserved CRUD/search methods:
 
 ## Development
 
-For a local Odoo 19 + PostgreSQL stack with seeded sample data (products, lots,
-stock and transfers), see [`dev/odoo19/README.md`](dev/odoo19/README.md).
-Postgres runs only inside the Docker network and does not publish a host port.
-Sensitive values live in `dev/odoo19/.env`, which is not committed.
+The local Odoo 19 + PostgreSQL stack used for manual testing lives in
+`dev/odoo19/` and is intentionally ignored by Git, along with its seed scripts
+and credentials. Postgres runs only inside the Docker network and does not
+publish a host port.
 
 Unit tests and quality gates:
 

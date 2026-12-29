@@ -2,6 +2,10 @@
 
 from pydantic import BaseModel
 
+DEFAULT_PAGE_SIZE = 20
+MAX_PAGE_SIZE = 100
+MAX_BATCH_SIZE = 100
+
 
 class RecordRef(BaseModel):
     """Reference to an Odoo record by id and display name."""
@@ -17,3 +21,10 @@ class Page[T](BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class ModelInfo(BaseModel):
+    """Basic information about an Odoo model."""
+
+    model: str
+    name: str

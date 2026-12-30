@@ -13,7 +13,13 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/odoo-mcp-demo.svg" alt="Animated demo: an AI prompt calls odoo-mcp tools, which plan transfers and stock replenishment in Odoo 19" width="900">
+  <a href="docs/assets/odoo-mcp-launch.mp4">
+    <img src="docs/assets/odoo-mcp-demo.svg" alt="An assistant checks mango stock, finds three deliveries short of fruit and drafts two internal transfers for 12 kg of mangoes and 8 kg of avocados." width="100%">
+  </a>
+  <br>
+  <a href="docs/assets/odoo-mcp-launch.mp4">Watch three inventory workflows in 26 seconds</a>
+  <br>
+  <sub>Simulated inventory data with writes enabled. The server defaults to read-only.</sub>
 </p>
 
 ## Tools

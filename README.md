@@ -12,15 +12,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green.svg"></a>
 </p>
 
-<p align="center">
-  <a href="docs/assets/odoo-mcp-launch.mp4">
-    <img src="docs/assets/odoo-mcp-demo.svg" alt="An assistant checks mango stock, finds three deliveries short of fruit and drafts two internal transfers for 12 kg of mangoes and 8 kg of avocados." width="100%">
-  </a>
-  <br>
-  <a href="docs/assets/odoo-mcp-launch.mp4">Watch three inventory workflows in 26 seconds</a>
-  <br>
-  <sub>Simulated inventory data with writes enabled. The server defaults to read-only.</sub>
-</p>
+https://github.com/user-attachments/assets/641ad98b-1f0f-4923-9dc8-53dd243606e4
 
 ## Tools
 
